@@ -36,6 +36,7 @@ jobs:
           python -m pipeline.features
           python -c "import pipeline.catalog as c; c.self_check()"
           python -c "import pipeline.worker"
+          python scripts/deep_vet.py --self-check
 
       - name: Run Nightly Shadow & Blindspot Scan
         run: python -m pipeline.worker

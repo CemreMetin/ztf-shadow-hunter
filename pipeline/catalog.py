@@ -69,13 +69,19 @@ def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional
 
 def _vizier_nearest(source: str, ra: float, dec: float, radius_arcsec: float, cols: str) -> Optional[List[str]]:
     """Return the nearest row's requested columns from a VizieR catalog, or None; raise if all mirrors fail."""
+    rows = vizier_rows(source, ra, dec, radius_arcsec, cols, max_rows=1)
+    return rows[0] if rows else None
+
+
+def vizier_rows(source: str, ra: float, dec: float, radius_arcsec: float, cols: str, max_rows: int = 50) -> List[List[str]]:
+    """All rows (nearest first) of the requested columns within the cone; raise if all mirrors fail."""
     params = {
         "-source": source,
         "-c": f"{ra:.6f} {dec:+.6f}",
         "-c.rs": f"{radius_arcsec:.1f}",
         "-out": cols,
         "-sort": "_r",
-        "-out.max": "1",
+        "-out.max": str(max_rows),
     }
     last_err = None
     for url in VIZIER_URLS:
@@ -85,11 +91,10 @@ def _vizier_nearest(source: str, ra: float, dec: float, radius_arcsec: float, co
             if resp.text.lstrip().startswith("<"):
                 raise ValueError("HTML error page instead of asu-tsv")
             if "-----" not in resp.text:
-                return None  # valid asu-tsv with only #comments: no source in the cone
+                return []  # valid asu-tsv with only #comments: no source in the cone
             # asu-tsv returns comments, header, units, dashes, then data rows
             rows = resp.text.split("-----", 1)[1].splitlines()[1:]
-            rows = [r for r in rows if r.strip() and not r.startswith("#")]
-            return [p.strip() for p in rows[0].split("\t")] if rows else None
+            return [[p.strip() for p in r.split("\t")] for r in rows if r.strip() and not r.startswith("#")]
         except Exception as exc:
             last_err = exc
     raise RuntimeError(f"VizieR {source} query failed: {last_err}")

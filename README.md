@@ -109,6 +109,8 @@ python triage.py
 - `o` — Open **ALeRCE + Legacy Survey + TNS + AAVSO VSX** in your browser
 - `q` / `Esc` — Save & quit
 
+**Deep-vet a pick before reporting it:** `python scripts/deep_vet.py <ZTF_OID>` merges ZTF DR (`catflags=0`, via SNAD) with post-DR alerts on a BJD_TDB axis, checks VSX / SIMBAD / TNS / Gaia DR3 variability / ASAS-SN variables as `MATCH` / `NO_MATCH_IN_SCOPE` / `OUT_OF_SCOPE` / `FAILED`, flags Gaia neighbors (`BLENDING_RISK`), `RUWE > 1.4` and AllWISE `IR_EXCESS`, and writes a plot plus `VSX_DRAFT_<OID>.md` to `journal/vetting/<OID>/`.
+
 ---
 
 ## Project Layout
@@ -124,7 +126,9 @@ python triage.py
 ├── ai/
 │   └── weirdness.py                     # Isolation Forest + domain weirdness scorer
 ├── scripts/
-│   └── make_cheat_sheet.py              # Generates triage_cheat_sheet.png
+│   ├── make_cheat_sheet.py              # Generates triage_cheat_sheet.png
+│   ├── benchmark_recall.py              # Recall + false-positive benchmark
+│   └── deep_vet.py                      # One-object deep vetting + VSX draft
 ├── triage.py                            # Dark-mode keyboard candidate reviewer
 ├── requirements-worker.txt              # Lightweight CI dependencies
 └── requirements.txt                     # Full local environment (scikit-learn + matplotlib)
