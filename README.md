@@ -5,7 +5,7 @@
 ![ZTF / ALeRCE](https://img.shields.io/badge/Data-ZTF%20%2F%20ALeRCE-8957E5)
 ![Scikit-Learn](https://img.shields.io/badge/ML-Isolation%20Forest-F7931E)
 
-**Part III of the Sunday Hunter Trilogy** — after chasing exoplanets in space ([TESS Planet Hunter](https://github.com/CemreMetin/tess-planet-hunter)) and buried Roman walls under Anatolian wheat fields ([Subsurface Ghost Hunter](https://github.com/CemreMetin/Subsurface-ghost-hunter)), I pointed my Sunday coffee ritual back up at the night sky, this time with **ZTF (Zwicky Transient Facility)**.
+**Part III of the Sunday Hunter Trilogy** — after chasing exoplanets in space ([TESS Planet Hunter](https://github.com/CemreMetin/tess-planet-hunter)) and buried Roman walls under Anatolian wheat fields ([Subsurface Ghost Hunter](https://github.com/CemreMetin/subsurface-ghost-hunter)), I pointed my Sunday coffee ritual back up at the night sky, this time with **ZTF (Zwicky Transient Facility)**.
 
 The original plan was simple: if I can't name a planet, maybe I can at least catch a fresh **supernova**. New ones explode every night in open ZTF data, so the odds looked great — right up until I realized every automated broker on Earth already runs `SN probability > 0.70` and reports the obvious ones to TNS before I've even finished brushing my teeth.
 
@@ -15,14 +15,14 @@ A weekly Sunday review can never win that race, so the supernova hunt is parked.
 | Part | Project | What It Hunts | Open Data |
 | :---: | :--- | :--- | :--- |
 | **I** | [TESS Planet Hunter](https://github.com/CemreMetin/tess-planet-hunter) | Undiscovered exoplanets | NASA TESS |
-| **II** | [Subsurface Ghost Hunter](https://github.com/CemreMetin/Subsurface-ghost-hunter) | Buried Roman foundations in Niğde | ESA Sentinel-2 |
+| **II** | [Subsurface Ghost Hunter](https://github.com/CemreMetin/subsurface-ghost-hunter) | Buried Roman foundations in Niğde | ESA Sentinel-2 |
 | **III** | **ZTF Shadow & Blindspot Hunter** *(this repo)* | Suddenly dimming stars & AI blind spots | ZTF / ALeRCE |
 
 ---
 
 ### My Twist on the Idea
 
-- **Hunt shadows, measured on real brightness:** A star counts as dimming only if the median of its 2 faintest points in the last 30 days sits **≥ 0.5 mag below its brightness in the ZTF reference image** and **≥ 3σ beyond its quiet-state scatter** (MAD of points at or above the reference only, floored at 0.05 mag, so a star's own past dips can't inflate its noise), using ALeRCE's reference-corrected apparent magnitude `magpsf_corr` (≥ 10 valid points required). The reference brightness is recovered per detection from `magpsf_corr` and `magpsf`; it is a coadd of many nights, so unlike the median of alerts it isn't biased toward the nights the star happened to change. Dips of TNS transients (reference shot while an old supernova was still bright) are rejected. That leaves dust-obscured young stars, R CrB-like fades and Boyajian's-Star analogs.
+- **Hunt shadows, measured against real brightness:** A star counts as dimming only if it recently got clearly fainter than its own ZTF reference image, and that drop is well outside its normal quiet wobble. The reference is a stack of many nights, so unlike the alerts themselves it isn't biased toward the nights the star happened to change. Dips caused by an old supernova still glowing in the reference are thrown out. What's left: dust-obscured young stars, R CrB-like fades and Boyajian's-Star analogs. *Exact rule:* median of the 2 faintest points in the last 30 days **≥ 0.5 mag below the reference** and **≥ 3σ beyond the quiet-state scatter** (MAD of points at or above the reference only, floored at 0.05 mag, so past dips can't inflate the noise), on ALeRCE's `magpsf_corr`, with ≥ 10 valid points.
 - **Hunt the classifier's blind spot:** Objects where ALeRCE's `lc_classifier` (latest version only) spreads its probability almost evenly across its 15 classes (normalized entropy ≥ 0.92).
 - **Honest novelty check:** Every candidate is matched against **AAVSO VSX** (variable stars) and **TNS** (transients). Only when both answer with no match does it get `NO_VSX_TNS_MATCH`; SIMBAD hits are shown for context. **Gaia DR3** proper motion > 50 mas/yr is rejected, because a nearby fast star drifts off its reference position and fakes a dimming residual.
 - **Keep the byproducts:** Already-explained objects become bonus datasets instead of candidates: eclipsing binaries (`lc_classifier` E, or VSX E/EA/EB/EW) go to `data/known_eclipsing_binaries.csv`, dwarf novae (VSX UG*, whose quiescence sits below an outburst-lit reference) to `data/known_cataclysmic_variables.csv`, and quasars/AGN (`lc_classifier` or SIMBAD QSO/AGN) to `data/agn_flares.csv`, so the entropy channel isn't flooded by quasars.
@@ -38,6 +38,7 @@ flowchart TD
     A[ALeRCE / ZTF Nightly Pool<br/>YSO + Periodic-Other + CV/Nova] --> B[Nightly GitHub Actions<br/>03:17 UTC]
     B --> C[Feature Extraction & Veto<br/>magpsf_corr baseline dip, g-r color, lc entropy]
     C -->|Known Eclipsing Binaries| D[data/known_eclipsing_binaries.csv]
+    C -->|Dwarf Novae| CV[data/known_cataclysmic_variables.csv]
     C -->|Big AGN Flares| E[data/agn_flares.csv]
     C -->|Dippers & Blind Spots| F[VSX + TNS + SIMBAD + Gaia PM Check<br/>pending_candidates/batch_YYYYMMDD.npz]
     F --> G[Sunday Local Scoring<br/>Isolation Forest + Domain Weirdness]
@@ -46,7 +47,7 @@ flowchart TD
 
 - **Stage 1 — Nightly Cloud Autopilot (`pipeline/worker.py`):** Runs every night at `03:17 UTC` on GitHub Actions, samples recently active YSO / Periodic-Other / CV-Nova objects with ≥ 10 detections, drops bogus data and broken reference corrections, runs the catalog checks, and commits a compact `.npz` batch back to the repo. `data/seen_oids.json` stores `{oid: last_scanned_mjd}`, so every object is re-examined after 30 days.
 - **Stage 2 — Local Weirdness Scorer (`ai/weirdness.py`):** On Sunday, merges the week's `.npz` batches and ranks candidates with ≥ 10 detections using **65% domain score** (`1 - exp(-x)` of dip depth, entropy excess, hybrid and no-match bonuses, on a fixed scale) and **35% Isolation Forest** on light-curve shape features only (no timespan or real/bogus, so short data isn't rewarded).
-- **Stage 3 — Sunday Keyboard Review (`triage.py`):** Dark-mode matplotlib UI showing the `g` and `r` **apparent magnitude** light curve (`magpsf_corr`; triangles `v` = fainter than the reference image), the `g - r` color evolution, and the dip / entropy breakdown. Press `o` to instantly open **ALeRCE**, **Legacy Survey**, **TNS**, and **AAVSO VSX** in your browser for the current target.
+- **Stage 3 — Sunday Keyboard Review (`triage.py`):** Dark-mode matplotlib UI showing the `g` and `r` **apparent magnitude** light curve (`magpsf_corr`; triangles `v` = fainter than the reference image), the `g - r` color evolution, and the dip / entropy breakdown. Press `o` to instantly open **ALeRCE**, **Legacy Survey**, **TNS**, **AAVSO VSX**, and **ASAS-SN** in your browser for the current target.
 
 ### Does It Actually Work? (`scripts/benchmark_recall.py`)
 
@@ -64,8 +65,8 @@ Since I'm still learning to read astronomical light curves by eye, I also wrote 
 
 ## Real Bugs I Hit While Testing Live Data
 
-- **The entropy calibration trap:** On my first live ALeRCE run, `lc_entropy >= 0.60` let 15 out of 20 objects straight through. Because `lc_classifier` splits probabilities across 15 classes, most normal variable stars sit around `0.65–0.82`. Tightening it to `>= 0.85` immediately cut the noise down to genuinely confused objects.
-- **Pool starvation:** Initially the worker processed the `YSO` query before everything else, so the nightly cap filled up before ever reaching the `Blindspot` and `Blue Fire` pools. Shuffling the combined pool deterministically per day fixed the balance right away.
+- **The entropy calibration trap:** On my first live ALeRCE run, `lc_entropy >= 0.60` let 15 out of 20 objects straight through. Because `lc_classifier` splits probabilities across 15 classes, most normal variable stars sit around `0.65–0.82`. Tightening it to `>= 0.85`, and later to `>= 0.92`, cut the list down to genuinely confused objects.
+- **Pool starvation:** Initially the worker processed the `YSO` query before everything else, so the nightly cap filled up before the `Periodic-Other` and `CV/Nova` pools ever got a turn. Shuffling the combined pool deterministically per day fixed the balance right away.
 - **Difference magnitude is not brightness:** My first Sunday shortlist was full of "stars dimming for 7 years". `magpsf` only measures the flux *difference* against the reference image, so a star whose reference was taken in a bright state looks negative forever. One of them was a 13.7 mag star moving ~1"/yr (Gaia: 1009 mas/yr) whose reference position kept producing a negative residual. Switching to `magpsf_corr` with a per-band baseline, rejecting `sigmapsf_corr = 100` (failed correction) and adding a Gaia proper-motion veto removed all 56 "always negative" objects from the dipper track.
 - **Alert medians lie about the baseline:** Alerts only exist when a star differs from its reference, so the median of detections skips every quiet night. Measuring the dip against the reference-image brightness fixed that, and exposed a new trap: old supernovae whose reference still contains the explosion "dip" forever, so TNS matches are now vetoed from the dipper track.
 - **Classifier entropy counted twice:** ALeRCE returns several `lc_classifier` versions side by side; computing entropy over all of them inflated it. Only the newest version is used now.
@@ -106,10 +107,11 @@ python triage.py
 - `Down` — Reject (`triage_logs/rejected_candidates.csv`)
 - `Up` — Flag for deeper follow-up (`triage_logs/flagged_candidates.csv`)
 - `Left` — Undo
-- `o` — Open **ALeRCE + Legacy Survey + TNS + AAVSO VSX** in your browser
+- `s` — Save current triage plot as PNG
+- `o` — Open **ALeRCE + Legacy Survey + TNS + AAVSO VSX + ASAS-SN** in your browser
 - `q` / `Esc` — Save & quit
 
-**Deep-vet a pick before reporting it:** `python scripts/deep_vet.py <ZTF_OID>` merges ZTF DR (`catflags=0`, via SNAD) with post-DR alerts on a BJD_TDB axis, checks VSX / SIMBAD / TNS / Gaia DR3 variability / ASAS-SN variables as `MATCH` / `NO_MATCH_IN_SCOPE` / `OUT_OF_SCOPE` / `FAILED`, flags Gaia neighbors (`BLENDING_RISK`), `RUWE > 1.4` and AllWISE `IR_EXCESS`, and writes a plot plus `VSX_DRAFT_<OID>.md` to `journal/vetting/<OID>/`.
+**Deep-vet a pick before reporting it:** `python scripts/deep_vet.py <ZTF_OID>` merges ZTF DR (`catflags=0`, via SNAD) with post-DR alerts on a BJD_TDB axis, checks VSX / SIMBAD / TNS / Gaia DR3 variability / ASAS-SN variables as `MATCH` / `NO_MATCH_IN_SCOPE` / `OUT_OF_SCOPE` / `FAILED`, flags Gaia neighbors (`BLENDING_RISK`), Riello `C*` / IPD blending, `RUWE > 1.25` quarantine, AllWISE `IR_EXCESS` (with Koenig+2014 W3 cut), Cody `M` asymmetry and `g ≥ 20.0` censoring warnings, and writes a plot plus `VSX_DRAFT_<OID>.md` to `journal/vetting/<OID>/`.
 
 ---
 
@@ -121,7 +123,7 @@ python triage.py
 ├── pipeline/
 │   ├── features.py                      # 10 physical/AI features & 64-pt LC packer
 │   ├── vetos.py                         # Shadow/Blindspot rules & byproduct split
-│   ├── catalog.py                       # SIMBAD + AAVSO VSX novelty checker
+│   ├── catalog.py                       # SIMBAD + VSX + TNS + Gaia DR3 novelty checker
 │   └── worker.py                        # Nightly ALeRCE harvester
 ├── ai/
 │   └── weirdness.py                     # Isolation Forest + domain weirdness scorer
