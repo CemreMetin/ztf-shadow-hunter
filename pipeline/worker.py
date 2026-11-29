@@ -14,14 +14,14 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 from alerce.core import Alerce
 from astropy.time import Time
 
-from pipeline.catalog import HIGH_PM_MASYR, NOVEL_LABEL, check_catalogs, known_byproduct_kind
+from pipeline.catalog import HIGH_PM_MASYR, NOVEL_LABEL, check_catalogs, known_byproduct_kind, service_health_lines
 from pipeline.features import FEATURE_NAMES, extract_features_and_pack
 from pipeline.vetos import evaluate_candidate
 
@@ -118,6 +118,26 @@ def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
     return combined
 
 
+def catalog_verdict(track: str, ra: float, dec: float) -> Tuple[str, str, str, bool]:
+    """Catalog stage for an evaluated candidate: (verdict, reason_or_kind, catalog_status, novel).
+
+    verdict is "REJECT" (reason), "BYPRODUCT" (kind) or "CANDIDATE" (track).
+    """
+    cat = check_catalogs(ra, dec)
+    status = str(cat["status"])
+    if cat["pm_masyr"] > HIGH_PM_MASYR:
+        # Nearby fast star: it drifts off its reference position and fakes a "dimming" residual
+        return "REJECT", "high_proper_motion", status, False
+    # Known dwarf novae, eclipsing binaries and quasars are explained already: keep them as datasets
+    known_kind = known_byproduct_kind(status)
+    if known_kind:
+        return "BYPRODUCT", known_kind, status, False
+    # A "dip" below the reference of a TNS transient means the reference was built while it was still bright
+    if track in ("SHADOW", "HYBRID") and "TNS:" in status:
+        return "REJECT", "transient_reference", status, False
+    return "CANDIDATE", track, status, bool(cat["novel"])
+
+
 def run_nightly_worker() -> None:
     client = Alerce()
     seen = load_seen()
@@ -134,6 +154,7 @@ def run_nightly_worker() -> None:
     kept: List[Dict[str, Any]] = []
     byproducts: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in BYPRODUCT_CSV}
     n_scanned = 0
+    n_fetch_failed = 0
     rejected_counts: Dict[str, int] = {}
 
     for _, row in pool.iterrows():
@@ -152,6 +173,7 @@ def run_nightly_worker() -> None:
             prob_df = client.query_probabilities(oid, format="pandas")
         except Exception as exc:
             print(f"[WARN] {oid} veri cekilemedi: {exc}")
+            n_fetch_failed += 1
             continue
         # Only mark as scanned after both queries succeeded, so network failures are retried
         seen[oid] = mjd_now
@@ -186,22 +208,14 @@ def run_nightly_worker() -> None:
             byproducts[label].append(byproduct_row())
             continue
 
-        cat = check_catalogs(ra, dec)
-        if cat["pm_masyr"] > HIGH_PM_MASYR:
-            # Nearby fast star: it drifts off its reference position and fakes a "dimming" residual
-            rejected_counts["high_proper_motion"] = rejected_counts.get("high_proper_motion", 0) + 1
+        cat_verdict, reason, catalog_status, novel = catalog_verdict(label, ra, dec)
+        if cat_verdict == "REJECT":
+            rejected_counts[reason] = rejected_counts.get(reason, 0) + 1
             continue
-        catalog_status = str(cat["status"])
-        # Known dwarf novae, eclipsing binaries and quasars are explained already: keep them as datasets
-        known_kind = known_byproduct_kind(catalog_status)
-        if known_kind:
-            byproducts[known_kind].append(byproduct_row(catalog_status))
+        if cat_verdict == "BYPRODUCT":
+            byproducts[reason].append(byproduct_row(catalog_status))
             continue
-        # A "dip" below the reference of a TNS transient means the reference was built while it was still bright
-        if label in ("SHADOW", "HYBRID") and "TNS:" in catalog_status:
-            rejected_counts["transient_reference"] = rejected_counts.get("transient_reference", 0) + 1
-            continue
-        if cat["novel"]:
+        if novel:
             tags = list(tags) + [NOVEL_LABEL]
 
         kept.append(
@@ -252,6 +266,13 @@ def run_nightly_worker() -> None:
         print(f"[OK] {len(kept)} unorthodox aday kaydedildi -> {out_path}")
     else:
         print("[INFO] Bu gece yeni unorthodox aday cikmadi.")
+
+    print("[SAGLIK] Dis servisler:")
+    fetch_total = n_scanned + n_fetch_failed
+    alerce_level = "[WARN]" if fetch_total and n_fetch_failed / fetch_total > 0.20 else "[OK]"
+    print(f"  {alerce_level} ALeRCE: {n_scanned}/{fetch_total} basarili")
+    for line in service_health_lines():
+        print(f"  {line}")
 
     save_seen(seen)
     print(

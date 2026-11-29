@@ -5,7 +5,7 @@ Controls:
   [Down]   Reject / Noise or boring       (saves to triage_logs/rejected_candidates.csv)
   [Up]     Flag for deep follow-up        (saves to triage_logs/flagged_candidates.csv)
   [Left]   Undo previous decision
-  [o]      Open ALeRCE + Legacy Survey + TNS in browser for current candidate
+  [o]      Open ALeRCE + Legacy Survey + TNS + VSX + ASAS-SN in browser for current candidate
   [q/Esc]  Save & quit
 """
 
@@ -251,10 +251,12 @@ class ZTFWeirdTriage:
             f"https://www.legacysurvey.org/viewer?ra={ra:.6f}&dec={dec:.6f}&layer=ls-dr10&zoom=15",
             f"https://www.wis-tns.org/search?ra={ra:.5f}&decl={dec:.5f}&radius=5&coords_unit=arcsec",
             f"https://www.aavso.org/vsx/index.php?view=results.submit1&coords={ra:.5f}+{dec:+.5f}&size=10&unit=3",
+            # Independent second telescope (ASAS-SN, V < ~17) to confirm a ZTF dip before a VSX submission
+            f"https://asas-sn.osu.edu/photometry?ra={ra:.5f}&dec={dec:.5f}&radius=0.5",
         ]
         for u in urls:
             webbrowser.open_new_tab(u)
-        print(f"[WEB] {oid} tarayicida acildi (ALeRCE + Legacy Survey + TNS + AAVSO VSX)")
+        print(f"[WEB] {oid} tarayicida acildi (ALeRCE + Legacy Survey + TNS + AAVSO VSX + ASAS-SN)")
 
     def record_decision(self, label: str) -> None:
         if self.idx >= self.total:

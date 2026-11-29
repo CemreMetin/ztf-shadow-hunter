@@ -17,6 +17,9 @@ MIN_BASELINE_POINTS = 10
 RECENT_DAYS = 30.0
 # ALeRCE writes sigmapsf_corr = 100 when the reference correction is invalid (e.g. moving star)
 BAD_CORR_ERR = 1.0
+QUIET_TOL_MAG = 0.15  # a point within this of its reference counts as quiet state
+MIN_QUIET_POINTS = 4
+SCATTER_FLOOR_MAG = 0.05  # never trust a scatter below ZTF's systematic floor
 
 FEATURE_NAMES = [
     "dip_mag",
@@ -131,8 +134,8 @@ def band_dip(
     """Drop of the recent faint state below the band's reference-image brightness.
 
     Returns (dip_mag, dip_sigma): median of the 2 faintest points in the last RECENT_DAYS minus the
-    median reference magnitude, and that drop divided by the band's normal scatter (robust MAD of
-    the detections) and point error.
+    median reference magnitude, and that drop divided by the band's quiet-state scatter (robust MAD of
+    points at/above the reference, all points if fewer than MIN_QUIET_POINTS) and point error.
     """
     if mag.size < MIN_BASELINE_POINTS or not np.isfinite(ref_mag).any():
         return 0.0, 0.0
@@ -141,7 +144,11 @@ def band_dip(
         return 0.0, 0.0
 
     baseline = float(np.nanmedian(ref_mag))
-    scatter = 1.4826 * float(np.median(np.abs(mag - np.median(mag))))
+    # Scatter from the quiet (at/above reference) side only: dips must not inflate their own noise
+    quiet = mag[mag <= ref_mag + QUIET_TOL_MAG]
+    pool = quiet if quiet.size >= MIN_QUIET_POINTS else mag
+    scatter = 1.4826 * float(np.median(np.abs(pool - np.median(pool))))
+    scatter = max(scatter, float(np.median(err)), SCATTER_FLOOR_MAG)
     r_mag, r_err = mag[recent], err[recent]
     faintest = np.argsort(r_mag)[::-1][:2]
     dip = float(np.median(r_mag[faintest])) - baseline
@@ -289,6 +296,11 @@ if __name__ == "__main__":
     ref = np.full(60, 16.0)
     d_flat = band_dip(t, flat, e, ref, t_end=59.0)
     d_dip = band_dip(t, dipped, e, ref, t_end=59.0)
+    # Active dimmer: 40% of history in 1.5-3 mag dips must not mask the fresh dip (V0963 Mon case)
+    active = dipped.copy()
+    active[5:29] += np.linspace(1.5, 3.0, 24)
+    d_active = band_dip(t, active, e, ref, t_end=59.0)
+    assert d_active[1] > 3.0, d_active
     # F_corr = F_ref + F_diff for a positive detection: 15.0 total with 16.0 diff -> ref ~15.55
     assert abs(reference_mag(np.array([15.0]), np.array([16.0]), np.array([1.0]))[0] - 15.546) < 0.01
     assert d_flat[0] < 0.1 and d_flat[1] < 3.0, d_flat

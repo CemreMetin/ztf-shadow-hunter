@@ -21,6 +21,8 @@ from pipeline.features import FEATURE_NAMES
 
 PENDING_DIR = Path("pending_candidates")
 MIN_NDET = 10
+# Below this many v2 candidates an outlier model has nothing to learn from: rank by domain score only
+MIN_IF_SAMPLES = 100
 # Shape-only features: timespan / rb_median / neg_frac would just reward short or artifact-ridden data
 IF_FEATURES = ["dip_mag", "dip_sigma", "amp_mag", "rise_slope", "fade_slope", "g_minus_r", "color_drift", "lc_entropy"]
 
@@ -58,7 +60,7 @@ def compute_isolation_score(features: np.ndarray) -> np.ndarray:
     with fixed constants (0.45 -> 0, 0.75 -> 1) instead of per-week min-max so weeks stay comparable.
     """
     n = features.shape[0]
-    if n < 8:
+    if n < MIN_IF_SAMPLES:
         return np.full(n, 0.5, dtype=np.float32)
 
     cols = np.column_stack([_col(features, name) for name in IF_FEATURES])
@@ -122,7 +124,7 @@ def score_batches(batch_paths: List[Path], output_path: Path) -> Path:
     iso_scores = compute_isolation_score(features)
 
     # Blend: 65% physical/AI domain weirdness + 35% unsupervised IsolationForest outlier score
-    if len(features) >= 8:
+    if len(features) >= MIN_IF_SAMPLES:
         weirdness = (0.65 * domain_scores + 0.35 * iso_scores).astype(np.float32)
     else:
         weirdness = domain_scores

@@ -24,6 +24,24 @@ TNS_SEARCH_URL = "https://tns.alerce.online/search"
 
 NOVEL_LABEL = "NO_VSX_TNS_MATCH"
 HIGH_PM_MASYR = 50.0
+WARN_FAIL_RATE = 0.20
+
+# {service: [ok, failed]} for the nightly health summary; a dead service must not fail silently
+SERVICE_STATS: Dict[str, List[int]] = {name: [0, 0] for name in ("SIMBAD", "VSX", "TNS", "Gaia")}
+
+
+def _record(service: str, ok: bool) -> None:
+    SERVICE_STATS[service][0 if ok else 1] += 1
+
+
+def service_health_lines() -> List[str]:
+    """One line per service; [WARN] when more than WARN_FAIL_RATE of its calls failed."""
+    lines = []
+    for name, (ok, failed) in SERVICE_STATS.items():
+        total = ok + failed
+        level = "[WARN]" if total and failed / total > WARN_FAIL_RATE else "[OK]"
+        lines.append(f"{level} {name}: {ok}/{total} basarili")
+    return lines
 
 
 def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[str]:
@@ -87,7 +105,7 @@ def _query_vsx(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[st
 
 
 def _query_tns(ra: float, dec: float) -> Optional[str]:
-    # shortcut: ALeRCE's key-free TNS proxy ignores `radius` and matches within ~3", which is enough
+    # ALeRCE's key-free TNS proxy ignores `radius` and matches within ~3", which is enough
     # for ZTF's sub-arcsec astrometry; switch to the official TNS bot API if wider cones are needed.
     resp = requests.post(TNS_SEARCH_URL, json={"ra": ra, "dec": dec, "radius": 15}, timeout=15)
     resp.raise_for_status()
@@ -102,10 +120,14 @@ def query_gaia_pm(ra: float, dec: float, radius_arcsec: float = 6.0) -> float:
     """Total Gaia DR3 proper motion (mas/yr) of the nearest source; NaN if none or the query fails."""
     try:
         row = _vizier_nearest("I/355/gaiadr3", ra, dec, radius_arcsec, "pmRA,pmDE")
+        _record("Gaia", True)
         if row is None or len(row) < 2 or not row[0] or not row[1]:
             return float("nan")
         return math.hypot(float(row[0]), float(row[1]))
-    except Exception:
+    except RuntimeError:
+        _record("Gaia", False)
+        return float("nan")
+    except ValueError:
         return float("nan")
 
 
@@ -149,10 +171,12 @@ def check_catalogs(ra: float, dec: float) -> Dict[str, object]:
         try:
             hit = query()
             answered.add(name)
+            _record(name, True)
             if hit:
                 matches.append(hit)
         except Exception:
             failed.append(name)
+            _record(name, False)
 
     known = any(m.startswith(("VSX:", "TNS:")) for m in matches)
     novel = {"VSX", "TNS"} <= answered and not known
@@ -162,7 +186,8 @@ def check_catalogs(ra: float, dec: float) -> Dict[str, object]:
     return {"status": " | ".join(parts) or "NO_MATCH_INCOMPLETE", "novel": novel, "pm_masyr": query_gaia_pm(ra, dec)}
 
 
-if __name__ == "__main__":
+def self_check() -> None:
+    """Offline checks, run in CI before the nightly scan."""
     assert known_byproduct_kind("SIMBAD:CV* (X) | VSX:UGSU+E (ASASSN-15bu)") == "cataclysmic_variable"
     assert known_byproduct_kind("SIMBAD:EB* (X) | VSX:EA (CSS_J040602.9+325124)") == "eclipsing_binary"
     assert known_byproduct_kind("NO_VSX_TNS_MATCH | SIMBAD:QSO (US 3297)") == "agn_flare"
@@ -171,6 +196,11 @@ if __name__ == "__main__":
     assert known_byproduct_kind("VSX:EA/RS (X)") == "eclipsing_binary"
     assert known_byproduct_kind("VSX:NL:+E (ZTF17aaaciwj)") is None
     assert known_byproduct_kind("VSX:ELL (X)") is None
+    print("catalog self-check OK")
+
+
+if __name__ == "__main__":
+    self_check()
     assert known_byproduct_kind("SIMBAD:BY* (ZTF J053048.78+100521.7) | VSX:TTS/ROT (ZTF J0530)") is None
     print("Tabby's Star  :", check_catalogs(301.564386, 44.456886))
     print("SN 2026aguc   :", check_catalogs(69.517202, -10.872126))

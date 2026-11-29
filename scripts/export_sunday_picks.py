@@ -84,6 +84,7 @@ def main() -> None:
             f"[Legacy Survey](https://www.legacysurvey.org/viewer?ra={ra:.6f}&dec={dec:.6f}&layer=ls-dr10&zoom=15)",
             f"[TNS](https://www.wis-tns.org/search?ra={ra:.5f}&decl={dec:.5f}&radius=10&coords_unit=arcsec)",
             f"[AAVSO VSX](https://www.aavso.org/vsx/index.php?view=results.submit1&coords={ra:.5f}+{dec:+.5f}&size=10&unit=3)",
+            f"[ASAS-SN](https://asas-sn.osu.edu/photometry?ra={ra:.5f}&dec={dec:.5f}&radius=0.5)",
         ])
         md_lines.extend([
             f"## {rank}. `{oid}` — {label}",
