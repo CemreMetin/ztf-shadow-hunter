@@ -34,7 +34,15 @@ BANDS = {"zg": ("g", "#2a9d8f"), "zr": ("r", "#c0392b")}
 ALERT_FID = {1: "zg", 2: "zr"}
 PAIR_TOL_DAYS = 0.005  # an alert and a DR point closer than this come from the same exposure
 ID_RADIUS, NEIGHBOR_RADIUS, BLEND_RADIUS, BLEND_DG = 2.0, 10.0, 5.0, 3.0
-RUWE_MAX = 1.4
+# Quarantine, not veto: RUWE > 1.25 marks a likely unresolved binary (Penoyre+2022, Castro-Ginard+2024), which
+# invalidates single-star CMD/SED use; real ringed/circumbinary dippers can sit at 1.25-1.4.
+RUWE_QUARANTINE = 1.25
+C_STAR_NSIGMA = 3.0
+IPD_GOFHA_MAX, IPD_FMP_MAX = 0.1, 2
+W1_SAT, W3_SAT = 8.0, 3.8
+DIP_WINDOW_DAYS, DIP_DEPTH_MAG, MIN_DIP_EPOCHS = 30.0, 0.5, 3
+G_CENSOR_MAG = 20.0  # ZTF g 5-sigma limit ~20.8: faint g points are censored, faking blueing in dips
+CODY_DIPPER, CODY_FRAC, CODY_MIN_N = 0.25, 0.10, 20
 
 # Fixed scope table: (G_min, G_max, Dec_min, Dec_max); None = no limit. First version by design: transparent,
 # fast, no extra queries. It ignores crowding and sky-coverage holes.
@@ -68,16 +76,73 @@ def ir_excess_flag(wise: Optional[Dict[str, str]]) -> Tuple[str, str]:
     qph, ccf, ex = wise["qph"], wise["ccf"], wise["ex"]
     if qph[:2].strip("AB"):
         return "UNCERTAIN", f"W1/W2 quality {qph[:2]} (need A/B)"
+    if float(wise["W1mag"]) < W1_SAT:
+        return "UNCERTAIN", f"W1={wise['W1mag']} < {W1_SAT}: saturated"
     w12 = float(wise["W1mag"]) - float(wise["W2mag"])
-    w3_ok = qph[2] in "AB" and ccf == "0000" and ex == "0" and wise["W3mag"]
-    w23 = float(wise["W2mag"]) - float(wise["W3mag"]) if w3_ok else None
-    txt = f"W1-W2={w12:+.2f}" + (f", W2-W3={w23:+.2f}" if w23 is not None else f", W2-W3 unused (qph={qph}, ccf={ccf}, ex={ex})")
+    w23 = None
+    if qph[2] == "U":
+        w3 = "W3-unconstrained (ph_qual=U is a 95% upper limit, not proof of disklessness)"
+    elif qph[2] not in "AB" or ccf != "0000" or ex != "0":
+        w3 = f"W2-W3 unused (qph={qph}, ccf={ccf}, ex={ex})"
+    elif float(wise["W3mag"]) < W3_SAT:
+        w3 = f"W3={wise['W3mag']} < {W3_SAT}: saturated"
+    elif not koenig_w3_ok(float(wise["snr3"] or 0), float(wise["chi2W3"] or "inf")):
+        w3 = f"W3 rejected by Koenig+2014 PAH/PSF rchi2 cut (snr3={wise['snr3']}, chi2W3={wise['chi2W3']})"
+    else:
+        w23 = float(wise["W2mag"]) - float(wise["W3mag"])
+        w3 = f"W2-W3={w23:+.2f}"
+    txt = f"W1-W2={w12:+.2f}, {w3}"
     # Photospheres sit near 0 in both colors; Koenig & Leisawitz 2014 class II disks reach W1-W2>0.25, W2-W3>1
     if w12 >= 0.25 or (w23 is not None and w23 >= 1.0):
         return "YES", txt
     if w23 is not None and w12 < 0.15 and w23 < 0.5:
         return "NO", txt
     return "UNCERTAIN", txt + " (no clean W3: a W1-W2-only null does not rule out a disk)"
+
+
+def koenig_w3_ok(snr: float, rchi2: float) -> bool:
+    """Koenig & Leisawitz 2014: a real W3 point source, not an 11.3 um PAH nebular knot. Needs snr > 8 in practice."""
+    return snr >= 5.0 and rchi2 < (snr - 8.0) / 8.0
+
+
+def c_star_sigma(gmag: float, bprp: float, c_raw: float) -> Tuple[float, float, bool]:
+    """Riello+2021 Eq. 18 corrected BP/RP flux excess C*, its 1-sigma spread at this G, and whether |C*| > 3 sigma."""
+    x = bprp
+    if x < 0.5:
+        f = 1.154360 + 0.033772 * x + 0.032277 * x ** 2
+    elif x < 4.0:
+        f = 1.162004 + 0.011464 * x + 0.049255 * x ** 2 - 0.005879 * x ** 3
+    else:
+        f = 1.057572 + 0.140537 * x
+    c_star = c_raw - f
+    sigma = 0.0059898 + 8.817481e-12 * gmag ** 7.618399
+    return c_star, sigma, abs(c_star) > C_STAR_NSIGMA * sigma
+
+
+def cody_asymmetry(mag: np.ndarray) -> float:
+    """Cody+2014 M = (mean of top+bottom 10% - median) / std, in magnitudes: M > 0.25 dipper, < -0.25 burster."""
+    mag = np.sort(mag[np.isfinite(mag)])
+    if mag.size < CODY_MIN_N:
+        return float("nan")
+    k = max(1, int(round(CODY_FRAC * mag.size)))
+    return float((np.mean(np.r_[mag[:k], mag[-k:]]) - np.median(mag)) / np.std(mag))
+
+
+def cody_label(m: float) -> str:
+    return "n<20" if not np.isfinite(m) else "dipper" if m > CODY_DIPPER else "burster" if m < -CODY_DIPPER else "symmetric"
+
+
+def ipd_blend(fmp: str, gofha: str, nss: str, ruwe: str) -> bool:
+    """Gaia IPD sign of a close double. gof_harmonic_amplitude alone rises with faintness and scan geometry,
+    so it only counts together with an elevated RUWE (Fabricius+2021)."""
+    return bool((nss and nss != "0") or (fmp and int(fmp) > IPD_FMP_MAX)
+                or (gofha and ruwe and float(gofha) > IPD_GOFHA_MAX and float(ruwe) > RUWE_QUARANTINE))
+
+
+def dip_epochs(bjd: np.ndarray, mag: np.ndarray, center: float, median: float) -> int:
+    """Distinct nights within +/-DIP_WINDOW_DAYS of center that sit >= DIP_DEPTH_MAG below the band median."""
+    m = (np.abs(bjd - center) <= DIP_WINDOW_DAYS) & (mag >= median + DIP_DEPTH_MAG)
+    return int(np.unique(np.floor(bjd[m])).size)
 
 
 def overlap_offset(t_a: np.ndarray, m_a: np.ndarray, t_b: np.ndarray, m_b: np.ndarray) -> Tuple[float, int]:
@@ -106,13 +171,35 @@ def self_check() -> None:
     assert scope_state("ASAS-SN vari", 18.46, 7.0) == "OUT_OF_SCOPE (G=18.46 > 17.0)"
     assert scope_state("ASAS-SN vari", 16.8, 7.0) is None
     assert scope_state("VSX", 21.0, -80.0) is None
-    clean = {"W1mag": "12.408", "W2mag": "12.031", "W3mag": "11.105", "qph": "AABU", "ccf": "0000", "ex": "0"}
-    assert ir_excess_flag(clean)[0] == "YES"
-    photo = dict(clean, W2mag="12.40", W3mag="12.30")
+    clean = {"W1mag": "12.408", "W2mag": "12.031", "W3mag": "11.105", "qph": "AABU", "ccf": "0000", "ex": "0",
+             "snr3": "6.4", "chi2W3": "0.878"}
+    flag, txt = ir_excess_flag(clean)
+    assert flag == "YES" and "Koenig+2014" in txt, txt  # W1-W2 carries it; snr3=6.4 W3 fails the PAH cut
+    photo = dict(clean, W2mag="12.40", W3mag="12.30", snr3="20", chi2W3="1.0")
     assert ir_excess_flag(photo)[0] == "NO"
-    assert ir_excess_flag(dict(photo, ccf="00D0"))[0] == "UNCERTAIN"  # nebular/artefact W3 cannot prove absence
+    assert ir_excess_flag(dict(photo, snr3="6.4"))[0] == "UNCERTAIN"  # PAH-suspect W3 cannot prove absence
+    assert ir_excess_flag(dict(photo, ccf="00D0"))[0] == "UNCERTAIN"
+    assert "W3-unconstrained" in ir_excess_flag(dict(photo, qph="AAUU"))[1]
+    assert ir_excess_flag(dict(photo, W1mag="7.5"))[0] == "UNCERTAIN"
     assert ir_excess_flag(dict(clean, qph="CAAU"))[0] == "UNCERTAIN"
     assert ir_excess_flag(None)[0] == "UNCERTAIN"
+    assert koenig_w3_ok(20.0, 1.0) and not koenig_w3_ok(20.0, 2.0) and not koenig_w3_ok(7.9, 0.0)
+    c, s, bad = c_star_sigma(16.833633, 2.695517, 1.438)  # ZTF18abxiswj, hand-computed f(x)=1.43564
+    assert abs(c - 0.00236) < 1e-4 and abs(s - 0.0253) < 1e-3 and not bad, (c, s)
+    assert c_star_sigma(16.8, 0.3, 1.154360 + 0.033772 * 0.3 + 0.032277 * 0.09 + 0.2)[2]
+    assert abs(c_star_sigma(18.0, 5.0, 1.057572 + 0.140537 * 5.0)[0]) < 1e-12
+    rng = np.random.default_rng(1)
+    base = rng.normal(17.0, 0.02, 200)
+    assert cody_label(cody_asymmetry(base)) == "symmetric"
+    assert cody_label(cody_asymmetry(np.r_[base, np.full(15, 18.5)])) == "dipper"
+    assert cody_label(cody_asymmetry(np.r_[base, np.full(15, 15.5)])) == "burster"
+    assert cody_label(cody_asymmetry(base[:10])) == "n<20"
+    nights = np.array([0.1, 0.2, 1.1, 2.1, 40.0])
+    assert not ipd_blend("1", "0.113", "0", "0.970")  # ZTF18abxiswj: faint-star gofha, single-star RUWE
+    assert not ipd_blend("0", "0.219", "0", "0.948")  # ZTF18aaakxrr
+    assert ipd_blend("0", "0.15", "0", "1.30") and ipd_blend("3", "", "0", "") and ipd_blend("0", "0.0", "2", "1.0")
+    assert not ipd_blend("2", "", "", "")
+    assert dip_epochs(nights, np.full(5, 18.0), 1.0, 17.0) == 3  # two points on night 0 count once, day 40 is outside
     t = np.arange(20.0)
     assert abs(paired_offset(t + 0.001, t * 0 + 17.02, t, t * 0 + 17.0)[0] - 0.02) < 1e-9
     assert paired_offset(t + 0.5, t * 0, t, t * 0)[1] == 0
@@ -228,7 +315,7 @@ def catalog_report(ra: float, dec: float, gmag: float) -> Tuple[List[str], List[
 def identity_report(ra: float, dec: float) -> Tuple[List[str], Dict[str, object]]:
     info: Dict[str, object] = {"flags": []}
     lines = []
-    gcols = "Source,RAJ2000,DEJ2000,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,e_Plx,RUWE,VarFlag"
+    gcols = "Source,RAJ2000,DEJ2000,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,e_Plx,RUWE,VarFlag,E(BP/RP),IPDfmp,IPDgofha,NSS"
     gaia, err = query(gcols, "I/355/gaiadr3", ra, dec, NEIGHBOR_RADIUS)
     me = SkyCoord(ra * u.deg, dec * u.deg)
     for g in gaia:
@@ -243,9 +330,23 @@ def identity_report(ra: float, dec: float) -> Tuple[List[str], Dict[str, object]
     else:
         lines.append(f"- **Gaia DR3 {target['Source']}** at {target['sep']:.2f}\": G={target['Gmag']}, BP-RP={target['BP-RP']}, "
                      f"Plx={target['Plx']}+/-{target['e_Plx']} mas, RUWE={target['RUWE']}, VarFlag={target['VarFlag']}")
-        if target["RUWE"] and float(target["RUWE"]) > RUWE_MAX:
-            info["flags"].append(f"RUWE>{RUWE_MAX} ({target['RUWE']})")
+        if target["RUWE"] and float(target["RUWE"]) > RUWE_QUARANTINE:
+            info["flags"].append(f"RUWE_QUARANTINE ({target['RUWE']} > {RUWE_QUARANTINE})")
+            lines.append(f"  - RUWE_QUARANTINE: likely unresolved binary, so no single-star CMD/SED reading; "
+                         "not a veto (ringed/circumbinary dippers can have RUWE 1.25-1.4)")
         g0 = float(target["Gmag"])
+        if target["BP-RP"] and target["E(BP/RP)"]:
+            c, s, bad = c_star_sigma(g0, float(target["BP-RP"]), float(target["E(BP/RP)"]))
+            lines.append(f"  - Riello+2021 C*={c:+.4f} vs 3 sigma={C_STAR_NSIGMA * s:.4f} (E(BP/RP)={target['E(BP/RP)']})"
+                         + (" **[GAIA_CSTAR_BLEND]**" if bad else ": BP/RP not contaminated"))
+            if bad:
+                info["flags"].append("GAIA_CSTAR_BLEND")
+        fmp, gofha, nss = target["IPDfmp"], target["IPDgofha"], target["NSS"]
+        ipd_bad = ipd_blend(fmp, gofha, nss, target["RUWE"])
+        lines.append(f"  - IPD: frac_multi_peak={fmp}%, gof_harmonic_amplitude={gofha}, NSS={nss}"
+                     + (" **[GAIA_IPD_BLEND]**" if ipd_bad else ""))
+        if ipd_bad:
+            info["flags"].append("GAIA_IPD_BLEND")
         for n in gaia[1:]:
             dg = float(n["Gmag"]) - g0 if n["Gmag"] else float("nan")
             risky = n["sep"] <= BLEND_RADIUS and dg < BLEND_DG
@@ -261,7 +362,7 @@ def identity_report(ra: float, dec: float) -> Tuple[List[str], Dict[str, object]
     lines.append(f"- **2MASS:** " + (f"`FAILED ({err})`" if err else
                  f"J{tm[0]['2MASS']} J={tm[0]['Jmag']} H={tm[0]['Hmag']} Ks={tm[0]['Kmag']} Qflg={tm[0]['Qflg']}" if tm else "no source within 2\""))
 
-    wcols = "AllWISE,W1mag,e_W1mag,W2mag,e_W2mag,W3mag,e_W3mag,W4mag,qph,ccf,ex,nb"
+    wcols = "AllWISE,W1mag,e_W1mag,W2mag,e_W2mag,W3mag,e_W3mag,W4mag,qph,ccf,ex,nb,snr3,chi2W3"
     wise, err = query(wcols, "II/328/allwise", ra, dec, ID_RADIUS, 1)
     info["wise"] = wise[0] if wise else None
     if err:
@@ -271,11 +372,36 @@ def identity_report(ra: float, dec: float) -> Tuple[List[str], Dict[str, object]
         w = info["wise"]
         if w:
             lines.append(f"- **AllWISE {w['AllWISE']}:** W1={w['W1mag']} W2={w['W2mag']} W3={w['W3mag']} W4={w['W4mag']} "
-                         f"qph={w['qph']} ccf={w['ccf']} ex={w['ex']} nb={w['nb']}")
+                         f"qph={w['qph']} ccf={w['ccf']} ex={w['ex']} nb={w['nb']} snr3={w['snr3']} chi2W3={w['chi2W3']}")
         info["ir"] = ir_excess_flag(w)
     lines.append(f"- **IR_EXCESS: {info['ir'][0]}** ({info['ir'][1]}). AllWISE epoch ~2010, ZTF 2018+; "
                  "interstellar reddening shifts W1-W2 only slightly. This is a flag, not a class.")
     return lines, info
+
+
+def lc_metrics(dr: pd.DataFrame, deep_bjd: float) -> Tuple[List[str], List[str]]:
+    """(lines, flags): Cody M on the primary DR oid per band, in-dip sampling, g-band censoring."""
+    lines, flags, epochs = [], [], []
+    for band in BANDS:
+        b = dr[dr["band"] == band]
+        if b.empty:
+            continue
+        primary = b["dr_oid"].value_counts().index[0]  # one field only, so field offsets cannot bias M
+        m = cody_asymmetry(b.loc[b["dr_oid"] == primary, "mag"].to_numpy())
+        n_dip = dip_epochs(b["bjd"].to_numpy(), b["mag"].to_numpy(), deep_bjd, float(b["mag"].median()))
+        epochs.append(n_dip)
+        lines.append(f"- `{band}` Cody+2014 M={m:+.2f} ({cody_label(m)}, DR oid `{primary}`); "
+                     f"nights >= {DIP_DEPTH_MAG} mag below median within +/-{DIP_WINDOW_DAYS:.0f} d of deepest point: {n_dip}")
+    if max(epochs, default=0) < MIN_DIP_EPOCHS:
+        flags.append("LOW_DIP_SAMPLING")
+        lines.append(f"- **[LOW_DIP_SAMPLING]** fewer than {MIN_DIP_EPOCHS} independent nights in the deepest dip")
+    g = dr.loc[dr["band"] == "zg", "mag"]
+    if not g.empty and g.max() >= G_CENSOR_MAG:
+        flags.append("G_CENSORING_WARNING")
+        lines.append(f"- **[G_CENSORING_WARNING]** faintest zg = {g.max():.2f} >= {G_CENSOR_MAG}: near the ZTF g 5-sigma limit "
+                     "(~20.8) the faintest g points are missing, which fakes blueing in dips by up to -1 mag. Do not claim "
+                     "UXor scattered-light blueing without ZFPS linear-flux forced photometry.")
+    return lines, flags
 
 
 # ---------- plot ----------
@@ -293,7 +419,8 @@ def plot(dr: pd.DataFrame, alerts: pd.DataFrame, oid: str, out: Path) -> Dict[st
         if depth.values[i] > best[0]:
             best = (depth.values[i], d["bjd"].values[i])
         stats[f"{band}_max"], stats[f"{band}_min"] = float(d["mag"].min()), float(d["mag"].max())
-        stats[f"{band}_p01"], stats[f"{band}_p99"] = float(d["mag"].quantile(0.01)), float(d["mag"].quantile(0.99))
+        for q in (1, 5, 95, 99):
+            stats[f"{band}_p{q:02d}"] = float(d["mag"].quantile(q / 100))
         for ax in (top, bot):
             ax.errorbar(d["bjd"] - 2400000, d["mag"], d["err"], fmt="o", ms=2.5, lw=0.5, color=color, alpha=0.75,
                         label=f"ZTF DR {label} (catflags=0, n={len(d)})")
@@ -346,13 +473,19 @@ def main(oid: str) -> None:
     png = out_dir / f"{oid}_lc.png"
     stats = plot(dr, alerts, oid, png)
     band = "zr" if "zr_max" in stats else "zg"
+    lc_lines, lc_flags = lc_metrics(dr, stats["deep_bjd"])
+
+    def range_line(b: str, head: str) -> str:
+        return (f"- **Range ({b}{head}):** {stats[f'{b}_max']:.2f} - {stats[f'{b}_min']:.2f} "
+                f"(5th-95th percentile {stats[f'{b}_p05']:.2f} - {stats[f'{b}_p95']:.2f}, OEJV 228; "
+                f"1st-99th {stats[f'{b}_p01']:.2f} - {stats[f'{b}_p99']:.2f})")
 
     j2000 = (f"{float(gaia['RAJ2000']):.6f} {float(gaia['DEJ2000']):+.6f} (Gaia DR3, epoch J2000)" if gaia
              else f"{ra:.6f} {dec:+.6f} (ZTF mean, not Gaia)")
     ids = [f"ZTF alert {oid}"] + (["Gaia DR3 " + gaia["Source"]] if gaia else [])
     ids += [f"2MASS J{info['2mass']['2MASS']}"] if info["2mass"] else []
     ids += [f"WISE {info['wise']['AllWISE']}"] if info["wise"] else []
-    flags = info["flags"] + [f"IR_EXCESS={info['ir'][0]}"]
+    flags = info["flags"] + lc_flags + [f"IR_EXCESS={info['ir'][0]}"]
 
     md = [
         f"# VSX draft - {oid}",
@@ -364,13 +497,9 @@ def main(oid: str) -> None:
         f"- **Coordinates (J2000):** {j2000}",
         f"- **Cross-IDs:** {'; '.join(ids)}",
         f"- **Variability type:** <type> (aperiodic dimming; no period searched in this version)",
-        f"- **Range ({band}, observed extremes, ZTF DR catflags=0):** {stats[f'{band}_max']:.2f} - {stats[f'{band}_min']:.2f} "
-        f"(1st-99th percentile {stats[f'{band}_p01']:.2f} - {stats[f'{band}_p99']:.2f})",
+        range_line(band, ", observed extremes, ZTF DR catflags=0"),
     ]
-    for b in BANDS:
-        if b != band and f"{b}_max" in stats:
-            md.append(f"- **Range ({b}):** {stats[f'{b}_max']:.2f} - {stats[f'{b}_min']:.2f} "
-                      f"(1st-99th percentile {stats[f'{b}_p01']:.2f} - {stats[f'{b}_p99']:.2f})")
+    md += [range_line(b, "") for b in BANDS if b != band and f"{b}_max" in stats]
     md += [
         f"- **Epoch of deepest observed minimum:** BJD_TDB {stats['deep_bjd']:.5f}",
         "- **Period:** none (not searched)",
@@ -384,6 +513,9 @@ def main(oid: str) -> None:
         "## Identity and blending",
         *id_lines,
         "",
+        "## Light-curve metrics",
+        *lc_lines,
+        "",
         "## Photometric consistency",
         *off_lines,
         "",
@@ -393,7 +525,7 @@ def main(oid: str) -> None:
     draft = out_dir / f"VSX_DRAFT_{oid}.md"
     draft.write_text("\n".join(md), encoding="utf-8")
 
-    for line in cat_lines + id_lines + off_lines:
+    for line in cat_lines + id_lines + lc_lines + off_lines:
         print(line.encode("ascii", "replace").decode())
     print(f"[OK] {draft} | {png} ({png.stat().st_size / 1e6:.2f} MB)")
 
