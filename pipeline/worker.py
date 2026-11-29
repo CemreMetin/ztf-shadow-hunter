@@ -1,8 +1,9 @@
 """Nightly GitHub Actions worker for ZTF Shadow & Blindspot Hunter.
 
-Pulls recent ZTF objects from ALeRCE across two unorthodox pools:
-  1. SHADOW pool    : Variable / dimming candidates with dominant negative alerts (isdiffpos = -1)
-  2. BLINDSPOT pool : Uncertain / cross-classifier conflict / blue-fire recent transients
+Pulls recently active ZTF variable stars (YSO, Periodic-Other, CV/Nova) from ALeRCE and keeps:
+  1. SHADOW    : recent apparent-magnitude drop below the star's own baseline (dippers)
+  2. BLINDSPOT : light curves the ALeRCE lc_classifier is genuinely confused by (high entropy)
+Supernova pools are parked on purpose: a weekly review can never win the TNS discovery race.
 
 Saves compact .npz vectors to pending_candidates/ and byproduct CSVs to data/.
 """
@@ -13,41 +14,52 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 from alerce.core import Alerce
 from astropy.time import Time
 
-from pipeline.catalog import check_catalog_novelty
+from pipeline.catalog import HIGH_PM_MASYR, NOVEL_LABEL, check_catalogs, known_byproduct_kind
 from pipeline.features import FEATURE_NAMES, extract_features_and_pack
 from pipeline.vetos import evaluate_candidate
 
 SEEN_FILE = Path("data/seen_oids.json")
-EB_CSV = Path("data/known_eclipsing_binaries.csv")
-AGN_CSV = Path("data/agn_flares.csv")
+BYPRODUCT_CSV = {
+    "eclipsing_binary": Path("data/known_eclipsing_binaries.csv"),
+    "cataclysmic_variable": Path("data/known_cataclysmic_variables.csv"),
+    "agn_flare": Path("data/agn_flares.csv"),
+}
 OUT_DIR = Path("pending_candidates")
 
 LOOKBACK_DAYS = int(os.environ.get("ZTF_LOOKBACK_DAYS", "14"))
-MAX_PER_QUERY = int(os.environ.get("ZTF_MAX_PER_QUERY", "45"))
+MAX_PER_QUERY = int(os.environ.get("ZTF_MAX_PER_QUERY", "60"))
 MAX_CANDIDATES_PER_NIGHT = int(os.environ.get("ZTF_MAX_CANDIDATES", "60"))
+RESCAN_DAYS = 30.0
 
 
-def load_seen() -> Set[str]:
+def load_seen() -> Dict[str, float]:
+    """{oid: last_scanned_mjd}."""
     if not SEEN_FILE.exists():
-        return set()
+        return {}
     try:
         data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-        return set(data) if isinstance(data, list) else set()
     except Exception:
-        return set()
+        return {}
+    if isinstance(data, dict):
+        return {str(k): float(v) for k, v in data.items()}
+    if isinstance(data, list):
+        # Legacy list was scored on difference magnitudes; MJD 0 makes those objects due for a rescan
+        return {str(oid): 0.0 for oid in data}
+    return {}
 
 
-def save_seen(seen: Set[str], max_items: int = 15000) -> None:
+def save_seen(seen: Dict[str, float], max_items: int = 15000) -> None:
+    """Keep the most recently scanned max_items objects."""
     SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(seen)[-max_items:]
-    SEEN_FILE.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    newest = dict(sorted(seen.items(), key=lambda kv: kv[1])[-max_items:])
+    SEEN_FILE.write_text(json.dumps(newest, indent=1, sort_keys=True), encoding="utf-8")
 
 
 def append_csv(path: Path, rows: List[Dict[str, Any]]) -> None:
@@ -76,53 +88,22 @@ def safe_query_objects(client: Alerce, **kwargs: Any) -> pd.DataFrame:
 
 
 def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
-    """Gather diverse unorthodox ZTF candidates from ALeRCE without focusing on textbook SNe."""
+    """Gather recently active ZTF variable stars from ALeRCE."""
     mjd_start = mjd_now - LOOKBACK_DAYS
     frames: List[pd.DataFrame] = []
 
-    # Pool 1: SHADOW — Variable stars & YSO/CV/Periodic-Other active recently (prime dipper hunting ground)
+    # Active variable stars with a real history (>= 10 detections) to build a baseline from
     for cls_name in ("YSO", "Periodic-Other", "CV/Nova"):
         frames.append(
             safe_query_objects(
                 client,
                 classifier="lc_classifier",
                 class_name=cls_name,
-                ndet=[5, 300],
+                ndet=[10, 3000],
                 lastmjd=[mjd_start, mjd_now],
                 order_by="lastmjd",
                 order_mode="DESC",
                 page_size=MAX_PER_QUERY,
-            )
-        )
-
-    # Pool 2: BLINDSPOT — Borderline / uncertain stamp_classifier transients (where AI disagrees)
-    for cls_name in ("SN", "VS"):
-        frames.append(
-            safe_query_objects(
-                client,
-                classifier="stamp_classifier",
-                class_name=cls_name,
-                probability=0.35,
-                ndet=[3, 120],
-                firstmjd=[mjd_start, mjd_now],
-                order_by="firstmjd",
-                order_mode="DESC",
-                page_size=MAX_PER_QUERY,
-            )
-        )
-
-    # Pool 3: RARE TRANSIENTS — SLSN / SNIbc / AGN-like rapid events
-    for cls_name in ("SLSN", "SNIbc"):
-        frames.append(
-            safe_query_objects(
-                client,
-                classifier="lc_classifier",
-                class_name=cls_name,
-                ndet=[3, 120],
-                lastmjd=[mjd_start, mjd_now],
-                order_by="lastmjd",
-                order_mode="DESC",
-                page_size=25,
             )
         )
 
@@ -132,7 +113,7 @@ def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
 
     combined = pd.concat(non_empty, ignore_index=True)
     combined = combined.drop_duplicates(subset=["oid"])
-    # Shuffle deterministically by day so Shadow, Blindspot and Rare pools are sampled evenly
+    # Shuffle deterministically by day so the class pools are sampled evenly
     combined = combined.sample(frac=1.0, random_state=int(mjd_now)).reset_index(drop=True)
     return combined
 
@@ -151,9 +132,8 @@ def run_nightly_worker() -> None:
     print(f"[INFO] Toplam benzersiz havuz: {len(pool)} nesne")
 
     kept: List[Dict[str, Any]] = []
-    eb_rows: List[Dict[str, Any]] = []
-    agn_rows: List[Dict[str, Any]] = []
-    newly_seen: Set[str] = set()
+    byproducts: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in BYPRODUCT_CSV}
+    n_scanned = 0
     rejected_counts: Dict[str, int] = {}
 
     for _, row in pool.iterrows():
@@ -161,9 +141,8 @@ def run_nightly_worker() -> None:
             break
 
         oid = str(row["oid"])
-        if oid in seen:
+        if mjd_now - seen.get(oid, float("-inf")) < RESCAN_DAYS:
             continue
-        newly_seen.add(oid)
 
         ra = float(row.get("meanra", np.nan))
         dec = float(row.get("meandec", np.nan))
@@ -174,10 +153,13 @@ def run_nightly_worker() -> None:
         except Exception as exc:
             print(f"[WARN] {oid} veri cekilemedi: {exc}")
             continue
+        # Only mark as scanned after both queries succeeded, so network failures are retried
+        seen[oid] = mjd_now
+        n_scanned += 1
 
         packed = extract_features_and_pack(det_df, prob_df)
         if packed is None:
-            rejected_counts["too_few_points"] = rejected_counts.get("too_few_points", 0) + 1
+            rejected_counts["no_corrected_baseline"] = rejected_counts.get("no_corrected_baseline", 0) + 1
             continue
 
         verdict, label, tags = evaluate_candidate(packed)
@@ -186,26 +168,41 @@ def run_nightly_worker() -> None:
             rejected_counts[label] = rejected_counts.get(label, 0) + 1
             continue
 
-        if verdict == "BYPRODUCT":
-            rec = {
+        def byproduct_row(catalog_status: str = "") -> Dict[str, Any]:
+            return {
                 "oid": oid,
                 "ra": round(ra, 5),
                 "dec": round(dec, 5),
                 "ndet": packed["ndet"],
                 "lc_class": packed["lc_top_class"],
                 "lc_prob": round(packed["lc_top_prob"], 3),
-                "amp_mag": round(float(packed["features"][1]), 3),
+                "amp_mag": round(float(packed["features"][FEATURE_NAMES.index("amp_mag")]), 3),
+                "dip_mag": round(float(packed["features"][FEATURE_NAMES.index("dip_mag")]), 3),
+                "catalog_status": catalog_status,
                 "discovered_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             }
-            if label == "eclipsing_binary":
-                eb_rows.append(rec)
-            elif label == "agn_flare":
-                agn_rows.append(rec)
+
+        if verdict == "BYPRODUCT":
+            byproducts[label].append(byproduct_row())
             continue
 
-        is_uncataloged, catalog_status = check_catalog_novelty(ra, dec)
-        if is_uncataloged:
-            tags = list(tags) + ["UNCATALOGED"]
+        cat = check_catalogs(ra, dec)
+        if cat["pm_masyr"] > HIGH_PM_MASYR:
+            # Nearby fast star: it drifts off its reference position and fakes a "dimming" residual
+            rejected_counts["high_proper_motion"] = rejected_counts.get("high_proper_motion", 0) + 1
+            continue
+        catalog_status = str(cat["status"])
+        # Known dwarf novae, eclipsing binaries and quasars are explained already: keep them as datasets
+        known_kind = known_byproduct_kind(catalog_status)
+        if known_kind:
+            byproducts[known_kind].append(byproduct_row(catalog_status))
+            continue
+        # A "dip" below the reference of a TNS transient means the reference was built while it was still bright
+        if label in ("SHADOW", "HYBRID") and "TNS:" in catalog_status:
+            rejected_counts["transient_reference"] = rejected_counts.get("transient_reference", 0) + 1
+            continue
+        if cat["novel"]:
+            tags = list(tags) + [NOVEL_LABEL]
 
         kept.append(
             {
@@ -220,8 +217,8 @@ def run_nightly_worker() -> None:
         )
 
     # Save byproducts
-    append_csv(EB_CSV, eb_rows)
-    append_csv(AGN_CSV, agn_rows)
+    for kind, rows in byproducts.items():
+        append_csv(BYPRODUCT_CSV[kind], rows)
 
     # Save compact .npz batch for local AI scoring & Sunday triage
     if kept:
@@ -256,11 +253,10 @@ def run_nightly_worker() -> None:
     else:
         print("[INFO] Bu gece yeni unorthodox aday cikmadi.")
 
-    seen.update(newly_seen)
     save_seen(seen)
     print(
-        f"[OZET] Yeni taranan: {len(newly_seen)} | Aday: {len(kept)} | "
-        f"EB yan urun: {len(eb_rows)} | AGN yan urun: {len(agn_rows)} | Elenen: {rejected_counts}"
+        f"[OZET] Taranan: {n_scanned} | Aday: {len(kept)} | "
+        f"Yan urun: { {k: len(v) for k, v in byproducts.items()} } | Elenen: {rejected_counts}"
     )
 
 

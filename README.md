@@ -9,7 +9,7 @@
 
 The original plan was simple: if I can't name a planet, maybe I can at least catch a fresh **supernova**. New ones explode every night in open ZTF data, so the odds looked great — right up until I realized every automated broker on Earth already runs `SN probability > 0.70` and reports the obvious ones to TNS before I've even finished brushing my teeth.
 
-Instead of racing billion-dollar survey pipelines for textbook explosions, I built a nightly bot that **rummages through ZTF's recycling bin**. Every night, a free GitHub Actions worker scans ALeRCE for the two things most supernova pipelines throw away or gloss over — **stars that suddenly go dark** (`isdiffpos = -1`) and **weird events where two AIs can't agree on what they're looking at** — cross-checks them against **SIMBAD** and **AAVSO VSX**, and packs the best candidates into tiny `.npz` files for a 15-minute Sunday keyboard review.
+A weekly Sunday review can never win that race, so the supernova hunt is parked. Instead, a free GitHub Actions worker scans ALeRCE every night for something that *does* move at Sunday speed: **variable stars that recently dropped below their own long-term brightness** and **light curves ALeRCE's classifier genuinely can't place**. Candidates are cross-checked against **AAVSO VSX**, **TNS**, **SIMBAD** and **Gaia DR3**, then packed into tiny `.npz` files for a 15-minute Sunday keyboard review.
 
 ### The Sunday Hunter Trilogy
 | Part | Project | What It Hunts | Open Data |
@@ -22,10 +22,10 @@ Instead of racing billion-dollar survey pipelines for textbook explosions, I bui
 
 ### My Twist on the Idea
 
-- **Hunt shadows, not just explosions (`isdiffpos = -1`):** Almost every supernova bot immediately discards negative difference-image alerts (stars getting *fainter* than the reference image). That's exactly where mysterious dimming events — **Tabby's Star (Boyajian's Star)** analogs, giant planetary ring systems like J1407b, disintegrating planet debris, and dust-obscured young stars — hide. It felt like the natural sequel to hunting planet transits with TESS.
-- **Hunt the AI's blind spots:** Instead of asking ALeRCE for objects it's 95% sure about, I look for objects where its image classifier (`stamp_classifier`) and light-curve classifier (`lc_classifier`) **disagree**, where the classifier's Shannon entropy is sky-high ("no idea what this is"), or where a transient stays unusually **blue and hot (`g - r < -0.10`)** instead of cooling down like a normal supernova.
-- **Automatic novelty check (SIMBAD + AAVSO VSX):** Every candidate is queried against SIMBAD and VizieR's AAVSO VSX catalog automatically. Anything missing from both gets an `UNCATALOGED` badge and a weirdness boost — because if I can't name a planet, maybe I can at least log an uncataloged variable star.
-- **Keep the byproducts:** Obvious eclipsing binaries (`data/known_eclipsing_binaries.csv`) and big AGN flares (`data/agn_flares.csv`) get saved as bonus datasets instead of being thrown away.
+- **Hunt shadows, measured on real brightness:** A star counts as dimming only if the median of its 2 faintest points in the last 30 days sits **≥ 0.5 mag below its brightness in the ZTF reference image** and **≥ 3σ beyond its normal scatter**, using ALeRCE's reference-corrected apparent magnitude `magpsf_corr` (≥ 10 valid points required). The reference brightness is recovered per detection from `magpsf_corr` and `magpsf`; it is a coadd of many nights, so unlike the median of alerts it isn't biased toward the nights the star happened to change. Dips of TNS transients (reference shot while an old supernova was still bright) are rejected. That leaves dust-obscured young stars, R CrB-like fades and Boyajian's-Star analogs.
+- **Hunt the classifier's blind spot:** Objects where ALeRCE's `lc_classifier` (latest version only) spreads its probability almost evenly across its 15 classes (normalized entropy ≥ 0.92).
+- **Honest novelty check:** Every candidate is matched against **AAVSO VSX** (variable stars) and **TNS** (transients). Only when both answer with no match does it get `NO_VSX_TNS_MATCH`; SIMBAD hits are shown for context. **Gaia DR3** proper motion > 50 mas/yr is rejected, because a nearby fast star drifts off its reference position and fakes a dimming residual.
+- **Keep the byproducts:** Already-explained objects become bonus datasets instead of candidates: eclipsing binaries (`lc_classifier` E, or VSX E/EA/EB/EW) go to `data/known_eclipsing_binaries.csv`, dwarf novae (VSX UG*, whose quiescence sits below an outburst-lit reference) to `data/known_cataclysmic_variables.csv`, and quasars/AGN (`lc_classifier` or SIMBAD QSO/AGN) to `data/agn_flares.csv`, so the entropy channel isn't flooded by quasars.
 
 ---
 
@@ -35,18 +35,18 @@ Just like my TESS pipeline, I kept the cloud worker super lightweight (no heavy 
 
 ```mermaid
 flowchart TD
-    A[ALeRCE / ZTF Nightly Pool<br/>Shadow + Blindspot + Rare] --> B[Nightly GitHub Actions<br/>03:17 UTC]
-    B --> C[Feature Extraction & Veto<br/>g/r light curve, isdiffpos, g-r color, AI entropy]
+    A[ALeRCE / ZTF Nightly Pool<br/>YSO + Periodic-Other + CV/Nova] --> B[Nightly GitHub Actions<br/>03:17 UTC]
+    B --> C[Feature Extraction & Veto<br/>magpsf_corr baseline dip, g-r color, lc entropy]
     C -->|Known Eclipsing Binaries| D[data/known_eclipsing_binaries.csv]
     C -->|Big AGN Flares| E[data/agn_flares.csv]
-    C -->|Unorthodox Candidates| F[SIMBAD & AAVSO VSX Check<br/>pending_candidates/batch_YYYYMMDD.npz]
-    F --> G[Sunday Local AI Scoring<br/>Isolation Forest + Domain Weirdness]
+    C -->|Dippers & Blind Spots| F[VSX + TNS + SIMBAD + Gaia PM Check<br/>pending_candidates/batch_YYYYMMDD.npz]
+    F --> G[Sunday Local Scoring<br/>Isolation Forest + Domain Weirdness]
     G --> H[Keyboard Triage UI<br/>Right: Verify · Down: Reject · Up: Flag · o: Open Web]
 ```
 
-- **Stage 1 — Nightly Cloud Autopilot (`pipeline/worker.py`):** Runs every night at `03:17 UTC` on GitHub Actions, shuffles across Shadow, Blindspot, and rare transient pools, filters out sensor bogus and boring textbook objects, queries SIMBAD + AAVSO VSX, and commits a compact `.npz` batch back to the repo.
-- **Stage 2 — Local Weirdness Scorer (`ai/weirdness.py`):** On Sunday, merges the week's `.npz` batches and ranks every candidate using a blend of **65% physical/AI weirdness** (dimming depth, model conflict, entropy, blue color, uncataloged bonus) and **35% unsupervised Isolation Forest** outlier scoring.
-- **Stage 3 — Sunday Keyboard Review (`triage.py`):** Dark-mode matplotlib UI showing the `g` and `r` band light curve (brightening as circles `o`, **dimming as downward triangles `v`**), the `g - r` color evolution, and the AI conflict breakdown. Press `o` to instantly open **ALeRCE**, **Legacy Survey**, **TNS**, and **AAVSO VSX** in your browser for the current target.
+- **Stage 1 — Nightly Cloud Autopilot (`pipeline/worker.py`):** Runs every night at `03:17 UTC` on GitHub Actions, samples recently active YSO / Periodic-Other / CV-Nova objects with ≥ 10 detections, drops bogus data and broken reference corrections, runs the catalog checks, and commits a compact `.npz` batch back to the repo. `data/seen_oids.json` stores `{oid: last_scanned_mjd}`, so every object is re-examined after 30 days.
+- **Stage 2 — Local Weirdness Scorer (`ai/weirdness.py`):** On Sunday, merges the week's `.npz` batches and ranks candidates with ≥ 10 detections using **65% domain score** (`1 - exp(-x)` of dip depth, entropy excess, hybrid and no-match bonuses, on a fixed scale) and **35% Isolation Forest** on light-curve shape features only (no timespan or real/bogus, so short data isn't rewarded).
+- **Stage 3 — Sunday Keyboard Review (`triage.py`):** Dark-mode matplotlib UI showing the `g` and `r` **apparent magnitude** light curve (`magpsf_corr`; triangles `v` = fainter than the reference image), the `g - r` color evolution, and the dip / entropy breakdown. Press `o` to instantly open **ALeRCE**, **Legacy Survey**, **TNS**, and **AAVSO VSX** in your browser for the current target.
 
 ### Reading the Plots (`triage_cheat_sheet.png`)
 
@@ -60,6 +60,10 @@ Since I'm still learning to read astronomical light curves by eye, I also wrote 
 
 - **The entropy calibration trap:** On my first live ALeRCE run, `lc_entropy >= 0.60` let 15 out of 20 objects straight through. Because `lc_classifier` splits probabilities across 15 classes, most normal variable stars sit around `0.65–0.82`. Tightening it to `>= 0.85` immediately cut the noise down to genuinely confused objects.
 - **Pool starvation:** Initially the worker processed the `YSO` query before everything else, so the nightly cap filled up before ever reaching the `Blindspot` and `Blue Fire` pools. Shuffling the combined pool deterministically per day fixed the balance right away.
+- **Difference magnitude is not brightness:** My first Sunday shortlist was full of "stars dimming for 7 years". `magpsf` only measures the flux *difference* against the reference image, so a star whose reference was taken in a bright state looks negative forever. One of them was a 13.7 mag star moving ~1"/yr (Gaia: 1009 mas/yr) whose reference position kept producing a negative residual. Switching to `magpsf_corr` with a per-band baseline, rejecting `sigmapsf_corr = 100` (failed correction) and adding a Gaia proper-motion veto removed all 56 "always negative" objects from the dipper track.
+- **Alert medians lie about the baseline:** Alerts only exist when a star differs from its reference, so the median of detections skips every quiet night. Measuring the dip against the reference-image brightness fixed that, and exposed a new trap: old supernovae whose reference still contains the explosion "dip" forever, so TNS matches are now vetoed from the dipper track.
+- **Classifier entropy counted twice:** ALeRCE returns several `lc_classifier` versions side by side; computing entropy over all of them inflated it. Only the newest version is used now.
+- **"Uncataloged" supernovae:** SIMBAD and VSX don't list fresh transients, so two TNS-registered supernovae were labeled uncataloged. TNS is now part of the check.
 - **Catalog TAP endpoints:** My first SIMBAD/VizieR TAP URLs timed out silently and returned `CHECK_FAILED` for every target. Switching to `simbad.u-strasbg.fr` (with a Harvard mirror fallback) and VizieR's lightweight `asu-tsv` cone-search endpoint made cross-matching fast and reliable.
 
 ---

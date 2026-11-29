@@ -1,30 +1,37 @@
-"""Lightweight, API-key-free catalog cross-match against SIMBAD and AAVSO VSX (via VizieR).
+"""Lightweight, API-key-free catalog cross-match: SIMBAD, AAVSO VSX, TNS and Gaia DR3 proper motion.
 
-Checks whether a ZTF coordinate is already a known variable/transient in major catalogs.
-Fail-safe by design: transient network errors never crash the nightly pipeline.
+"Novel" here only means: no match in the variable-star (VSX) and transient (TNS) catalogs.
+SIMBAD is reported for context; most faint field stars are simply absent from it.
+Fail-safe by design: network errors never crash the nightly pipeline.
 """
 
-from typing import Tuple
+import math
+import re
+from typing import Dict, List, Optional
+
 import requests
 
 SIMBAD_TAP_URLS = (
     "https://simbad.u-strasbg.fr/simbad/sim-tap/sync",
     "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
 )
-
-# VizieR lightweight TSV cone-search endpoint for AAVSO VSX (B/vsx/vsx)
-VIZIER_VSX_URLS = (
-    "https://vizier.cds.unistra.fr/viz-bin/asu-tsv",
+# CDS asu-tsv answered 404 in Nov 2026, so the Harvard mirror goes first
+VIZIER_URLS = (
     "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv",
+    "https://vizier.cds.unistra.fr/viz-bin/asu-tsv",
 )
+TNS_SEARCH_URL = "https://tns.alerce.online/search"
+
+NOVEL_LABEL = "NO_VSX_TNS_MATCH"
+HIGH_PM_MASYR = 50.0
 
 
-def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Tuple[bool, str]:
-    radius_deg = radius_arcsec / 3600.0
+def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[str]:
+    """Return 'SIMBAD:otype (name)' or None; raise if every mirror fails."""
     adql = (
         f"SELECT TOP 1 main_id, otype FROM basic "
         f"WHERE CONTAINS(POINT('ICRS', ra, dec), "
-        f"CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius_deg:.6f})) = 1"
+        f"CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius_arcsec / 3600.0:.6f})) = 1"
     )
     last_err = None
     for url in SIMBAD_TAP_URLS:
@@ -36,89 +43,136 @@ def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Tuple[bo
             )
             resp.raise_for_status()
             rows = resp.json().get("data", [])
-            if not rows:
-                return False, ""
-            main_id, otype = rows[0][0], rows[0][1]
-            return True, f"SIMBAD:{otype} ({main_id})"
+            return f"SIMBAD:{rows[0][1]} ({rows[0][0]})" if rows else None
         except Exception as exc:
             last_err = exc
     raise RuntimeError(f"SIMBAD query failed: {last_err}")
 
 
-def _query_vsx(ra: float, dec: float, radius_arcsec: float = 5.0) -> Tuple[bool, str]:
+def _vizier_nearest(source: str, ra: float, dec: float, radius_arcsec: float, cols: str) -> Optional[List[str]]:
+    """Return the nearest row's requested columns from a VizieR catalog, or None; raise if all mirrors fail."""
     params = {
-        "-source": "B/vsx/vsx",
+        "-source": source,
         "-c": f"{ra:.6f} {dec:+.6f}",
         "-c.rs": f"{radius_arcsec:.1f}",
-        "-out": "Name,Type",
+        "-out": cols,
+        "-sort": "_r",
         "-out.max": "1",
     }
     last_err = None
-    for url in VIZIER_VSX_URLS:
+    for url in VIZIER_URLS:
         try:
             resp = requests.get(url, params=params, timeout=10)
             resp.raise_for_status()
-            lines = [
-                ln.strip()
-                for ln in resp.text.splitlines()
-                if ln.strip() and not ln.startswith("#")
-            ]
-            # asu-tsv returns header, units, dashes, then data rows
-            data_rows = []
-            passed_dashes = False
-            for ln in lines:
-                if ln.startswith("---"):
-                    passed_dashes = True
-                    continue
-                if passed_dashes:
-                    data_rows.append(ln)
-            if not data_rows:
-                return False, ""
-            parts = [p.strip() for p in data_rows[0].split("\t")]
-            name = parts[0] if len(parts) > 0 else "VSX"
-            vtype = parts[1] if len(parts) > 1 and parts[1] else "Var"
-            return True, f"VSX:{vtype} ({name})"
+            if resp.text.lstrip().startswith("<"):
+                raise ValueError("HTML error page instead of asu-tsv")
+            if "-----" not in resp.text:
+                return None  # valid asu-tsv with only #comments: no source in the cone
+            # asu-tsv returns comments, header, units, dashes, then data rows
+            rows = resp.text.split("-----", 1)[1].splitlines()[1:]
+            rows = [r for r in rows if r.strip() and not r.startswith("#")]
+            return [p.strip() for p in rows[0].split("\t")] if rows else None
         except Exception as exc:
             last_err = exc
-    raise RuntimeError(f"VSX query failed: {last_err}")
+    raise RuntimeError(f"VizieR {source} query failed: {last_err}")
 
 
-def check_catalog_novelty(ra: float, dec: float, radius_arcsec: float = 5.0) -> Tuple[bool, str]:
-    """Return (is_uncataloged, status_label) for a sky coordinate.
+def _query_vsx(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[str]:
+    row = _vizier_nearest("B/vsx/vsx", ra, dec, radius_arcsec, "Name,Type")
+    if row is None:
+        return None
+    name = row[0] or "VSX"
+    vtype = row[1] if len(row) > 1 and row[1] else "Var"
+    return f"VSX:{vtype} ({name})"
 
-    - (True, "UNCATALOGED")           -> Not found in SIMBAD or AAVSO VSX within radius!
-    - (False, "VSX:... | SIMBAD:...") -> Known cataloged object
-    - (False, "CHECK_FAILED")         -> Both services timed out / errored
+
+def _query_tns(ra: float, dec: float) -> Optional[str]:
+    # shortcut: ALeRCE's key-free TNS proxy ignores `radius` and matches within ~3", which is enough
+    # for ZTF's sub-arcsec astrometry; switch to the official TNS bot API if wider cones are needed.
+    resp = requests.post(TNS_SEARCH_URL, json={"ra": ra, "dec": dec, "radius": 15}, timeout=15)
+    resp.raise_for_status()
+    obj = resp.json().get("object_data")
+    if not obj:
+        return None
+    otype = (obj.get("object_type") or {}).get("name") or "AT"
+    return f"TNS:{obj.get('name_prefix', '')} {obj.get('objname', '?')} ({otype})"
+
+
+def query_gaia_pm(ra: float, dec: float, radius_arcsec: float = 6.0) -> float:
+    """Total Gaia DR3 proper motion (mas/yr) of the nearest source; NaN if none or the query fails."""
+    try:
+        row = _vizier_nearest("I/355/gaiadr3", ra, dec, radius_arcsec, "pmRA,pmDE")
+        if row is None or len(row) < 2 or not row[0] or not row[1]:
+            return float("nan")
+        return math.hypot(float(row[0]), float(row[1]))
+    except Exception:
+        return float("nan")
+
+
+SIMBAD_AGN_TYPES = ("QSO", "AGN", "Sy1", "Sy2", "SyG", "BLL", "Bla", "LIN", "Q?", "AG?")
+
+
+def known_byproduct_kind(status: str) -> Optional[str]:
+    """Map a catalog status to a known class that belongs in a byproduct CSV, not the candidate list.
+
+    VSX UG* -> cataclysmic_variable (dwarf nova quiescence below an outburst-lit reference),
+    VSX EA/EB/EW -> eclipsing_binary (periodic, known dips), SIMBAD QSO/AGN -> agn_flare.
     """
-    simbad_ok = False
-    vsx_ok = False
-    matches = []
+    vsx = re.search(r"VSX:([^ ]+) \(", status)
+    # Primary type only: "UGSU+E" is a dwarf nova, "EA/RS" an eclipsing binary, "NL:+E" stays (nova-like low states are real fades)
+    vtype = re.split(r"[+/]", vsx.group(1))[0].rstrip(":") if vsx else ""
+    if vtype.startswith("UG"):
+        return "cataclysmic_variable"
+    if vtype in ("E", "EA", "EB", "EW"):
+        return "eclipsing_binary"
+    simbad = re.search(r"SIMBAD:([^ ]+) \(", status)
+    if simbad and simbad.group(1) in SIMBAD_AGN_TYPES:
+        return "agn_flare"
+    return None
 
-    try:
-        hit, label = _query_simbad(ra, dec, radius_arcsec)
-        simbad_ok = True
-        if hit:
-            matches.append(label)
-    except Exception:
-        pass
 
-    try:
-        hit, label = _query_vsx(ra, dec, radius_arcsec)
-        vsx_ok = True
-        if hit:
-            matches.append(label)
-    except Exception:
-        pass
+def check_catalogs(ra: float, dec: float) -> Dict[str, object]:
+    """Cross-match one coordinate.
 
-    if matches:
-        return False, " | ".join(matches)
-    if simbad_ok or vsx_ok:
-        return True, "UNCATALOGED"
-    return False, "CHECK_FAILED"
+    Returns {"status": str, "novel": bool, "pm_masyr": float}:
+      - novel=True only if BOTH VSX and TNS answered and neither has a match.
+      - status lists every match, NO_VSX_TNS_MATCH, and CHECK_FAILED(...) for services that failed.
+    """
+    matches: List[str] = []
+    failed: List[str] = []
+    answered = set()
+    for name, query in (
+        ("SIMBAD", lambda: _query_simbad(ra, dec)),
+        ("VSX", lambda: _query_vsx(ra, dec)),
+        ("TNS", lambda: _query_tns(ra, dec)),
+    ):
+        try:
+            hit = query()
+            answered.add(name)
+            if hit:
+                matches.append(hit)
+        except Exception:
+            failed.append(name)
+
+    known = any(m.startswith(("VSX:", "TNS:")) for m in matches)
+    novel = {"VSX", "TNS"} <= answered and not known
+    parts = ([NOVEL_LABEL] if novel else []) + matches
+    if failed:
+        parts.append(f"CHECK_FAILED({','.join(failed)})")
+    return {"status": " | ".join(parts) or "NO_MATCH_INCOMPLETE", "novel": novel, "pm_masyr": query_gaia_pm(ra, dec)}
 
 
 if __name__ == "__main__":
-    # Test 1: Boyajian's Star (KIC 8462852) -> should match SIMBAD & VSX
-    print("Tabby's Star:", check_catalog_novelty(301.564386, 44.456886, radius_arcsec=10.0))
-    # Test 2: Empty sky patch -> should return UNCATALOGED
-    print("Empty patch :", check_catalog_novelty(150.0123, 2.0456, radius_arcsec=5.0))
+    assert known_byproduct_kind("SIMBAD:CV* (X) | VSX:UGSU+E (ASASSN-15bu)") == "cataclysmic_variable"
+    assert known_byproduct_kind("SIMBAD:EB* (X) | VSX:EA (CSS_J040602.9+325124)") == "eclipsing_binary"
+    assert known_byproduct_kind("NO_VSX_TNS_MATCH | SIMBAD:QSO (US 3297)") == "agn_flare"
+    assert known_byproduct_kind("SIMBAD:TT* (Haro 4-259) | VSX:Var (NSV 2007)") is None
+    assert known_byproduct_kind("SIMBAD:EB* (X) | VSX:E (Gaia DR3 3389939385186146816)") == "eclipsing_binary"
+    assert known_byproduct_kind("VSX:EA/RS (X)") == "eclipsing_binary"
+    assert known_byproduct_kind("VSX:NL:+E (ZTF17aaaciwj)") is None
+    assert known_byproduct_kind("VSX:ELL (X)") is None
+    assert known_byproduct_kind("SIMBAD:BY* (ZTF J053048.78+100521.7) | VSX:TTS/ROT (ZTF J0530)") is None
+    print("Tabby's Star  :", check_catalogs(301.564386, 44.456886))
+    print("SN 2026aguc   :", check_catalogs(69.517202, -10.872126))
+    print("HPM ZTF18acydpej:", check_catalogs(197.159779, 8.073754))
+    print("Empty patch   :", check_catalogs(150.0123, 2.0456))

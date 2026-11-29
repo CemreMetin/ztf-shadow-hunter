@@ -16,7 +16,17 @@ import numpy as np
 from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import RobustScaler
 
+from pipeline.catalog import NOVEL_LABEL
+from pipeline.features import FEATURE_NAMES
+
 PENDING_DIR = Path("pending_candidates")
+MIN_NDET = 10
+# Shape-only features: timespan / rb_median / neg_frac would just reward short or artifact-ridden data
+IF_FEATURES = ["dip_mag", "dip_sigma", "amp_mag", "rise_slope", "fade_slope", "g_minus_r", "color_drift", "lc_entropy"]
+
+
+def _col(features: np.ndarray, name: str) -> np.ndarray:
+    return features[:, FEATURE_NAMES.index(name)]
 
 
 def compute_domain_weirdness(
@@ -24,67 +34,39 @@ def compute_domain_weirdness(
     tracks: np.ndarray,
     catalog_status: np.ndarray = None,
 ) -> np.ndarray:
-    """Compute a 0..1 domain-informed weirdness score from the 10 physical/AI features.
+    """0..1 domain score on a fixed, week-independent scale: 1 - exp(-raw), so it never saturates.
 
-    Feature order (pipeline.features.FEATURE_NAMES):
-      0: neg_frac, 1: amp_mag, 2: rise_slope, 3: fade_slope,
-      4: g_minus_r, 5: color_drift, 6: lc_entropy, 7: ai_disagreement,
-      8: timespan_days, 9: rb_median
+    raw adds up: dip depth in units of 0.75 mag, lc_entropy above 0.80 in units of 0.10,
+    +0.3 for HYBRID and +0.3 for no VSX/TNS match. Examples: 0.5 mag dip -> 0.49, 1 mag -> 0.74, 2 mag -> 0.93.
     """
-    neg_frac = np.clip(features[:, 0], 0.0, 1.0)
-    amp_mag = np.clip(features[:, 1], 0.0, 4.0)
-    rise_slope = features[:, 2]
-    g_minus_r = features[:, 4]
-    lc_entropy = np.clip(features[:, 6], 0.0, 1.0)
-    ai_disagreement = np.clip(features[:, 7], 0.0, 1.0)
-    rb_median = np.clip(features[:, 9], 0.0, 1.0)
-
-    # 1. Shadow Dipping strength (dominant negative alerts + meaningful depth)
-    shadow_score = neg_frac * np.clip(amp_mag / 1.5, 0.0, 1.0)
-
-    # 2. AI Blindspot strength (conflict + entropy)
-    blindspot_score = 0.55 * ai_disagreement + 0.45 * lc_entropy
-
-    # 3. Blue Fire strength (very blue color + fast brightening)
-    blue_strength = np.clip((-g_minus_r - 0.05) / 0.6, 0.0, 1.0)
-    fast_rise = np.clip((-rise_slope) / 0.5, 0.0, 1.0)
-    blue_fire_score = 0.65 * blue_strength + 0.35 * fast_rise
-
-    # Primary signal is the strongest unorthodox channel, boosted if HYBRID or UNCATALOGED
-    primary = np.maximum.reduce([shadow_score, blindspot_score, blue_fire_score])
-    hybrid_bonus = np.where(tracks == "HYBRID", 0.14, 0.0)
-    novelty_bonus = (
-        np.where(catalog_status == "UNCATALOGED", 0.12, 0.0)
-        if catalog_status is not None
-        else 0.0
-    )
+    dip = np.clip(_col(features, "dip_mag"), 0.0, None)
+    entropy = _col(features, "lc_entropy")
+    raw = dip / 0.75 + np.clip(entropy - 0.80, 0.0, None) / 0.10
+    raw = raw + np.where(tracks == "HYBRID", 0.3, 0.0)
+    if catalog_status is not None:
+        raw = raw + np.where(np.char.startswith(catalog_status.astype(str), NOVEL_LABEL), 0.3, 0.0)
 
     # Slight weighting by real/bogus quality so crisp real signals rank above noisy ones
-    quality = 0.75 + 0.25 * rb_median
-    return np.clip((primary + hybrid_bonus + novelty_bonus) * quality, 0.0, 1.0).astype(np.float32)
+    quality = 0.75 + 0.25 * np.clip(_col(features, "rb_median"), 0.0, 1.0)
+    return ((1.0 - np.exp(-raw)) * quality).astype(np.float32)
 
 
 def compute_isolation_score(features: np.ndarray) -> np.ndarray:
-    """Unsupervised Isolation Forest outlier score normalized to [0, 1]."""
+    """Isolation Forest anomaly score on shape features, on the forest's own absolute scale.
+
+    -score_samples is ~0.5 for ordinary points and approaches 1 for clear outliers; it is mapped
+    with fixed constants (0.45 -> 0, 0.75 -> 1) instead of per-week min-max so weeks stay comparable.
+    """
     n = features.shape[0]
     if n < 8:
         return np.full(n, 0.5, dtype=np.float32)
 
-    clean = np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    cols = np.column_stack([_col(features, name) for name in IF_FEATURES])
+    clean = np.nan_to_num(cols, nan=0.0, posinf=0.0, neginf=0.0)
     scaled = RobustScaler().fit_transform(clean)
-
-    iso = IsolationForest(
-        n_estimators=200,
-        contamination="auto",
-        random_state=42,
-    )
-    iso.fit(scaled)
-    # decision_function: lower = more anomalous -> invert so higher = weirder
-    raw = -iso.decision_function(scaled)
-    lo, hi = float(np.min(raw)), float(np.max(raw))
-    if hi - lo < 1e-6:
-        return np.full(n, 0.5, dtype=np.float32)
-    return ((raw - lo) / (hi - lo)).astype(np.float32)
+    iso = IsolationForest(n_estimators=200, contamination="auto", random_state=42).fit(scaled)
+    raw = -iso.score_samples(scaled)
+    return np.clip((raw - 0.45) / 0.30, 0.0, 1.0).astype(np.float32)
 
 
 def load_and_merge_batches(paths: List[Path]) -> Dict[str, np.ndarray]:
@@ -95,6 +77,9 @@ def load_and_merge_batches(paths: List[Path]) -> Dict[str, np.ndarray]:
     for p in paths:
         data = np.load(p, allow_pickle=True)
         if "oids" not in data or len(data["oids"]) == 0:
+            continue
+        if list(data["feature_names"]) != FEATURE_NAMES:
+            print(f"[SKIP] {p.name}: eski ozellik seti (fark-goruntusu parlakligi), yeniden taranacak.")
             continue
         if feature_names is None and "feature_names" in data:
             feature_names = data["feature_names"]
@@ -123,6 +108,9 @@ def load_and_merge_batches(paths: List[Path]) -> Dict[str, np.ndarray]:
 
 def score_batches(batch_paths: List[Path], output_path: Path) -> Path:
     data = load_and_merge_batches(batch_paths)
+    if data:
+        keep = data["ndet"] >= MIN_NDET
+        data = {k: (v if k == "feature_names" else v[keep]) for k, v in data.items()}
     if not data or len(data.get("oids", [])) == 0:
         raise RuntimeError("Skorlanacak aday bulunamadi.")
 

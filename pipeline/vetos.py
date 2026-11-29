@@ -1,74 +1,61 @@
-"""Unorthodox selection rules, artifact vetos, and byproduct classification."""
+"""Selection rules, artifact vetos, and byproduct classification."""
 
 from typing import Any, Dict, List, Tuple
+
+from pipeline.features import FEATURE_NAMES
+
+DIP_MIN_MAG = 0.50
+DIP_MIN_SIGMA = 3.0
+DEEP_DIP_MAG = 1.00
+ENTROPY_MIN = 0.92
+MAX_BAD_CORR_FRAC = 0.50
+AGN_CLASSES = ("AGN", "QSO", "Blazar")
 
 
 def evaluate_candidate(packed: Dict[str, Any]) -> Tuple[str, str, List[str]]:
     """Classify an analyzed ZTF object into:
       - ("CANDIDATE", track, tags)  -> Keep for Sunday weirdness scoring & triage
       - ("BYPRODUCT", kind, tags)   -> Save to bonus CSV dataset instead of discarding
-      - ("REJECT", reason, [])      -> Bogus / too short / boring textbook object
+      - ("REJECT", reason, [])      -> Bogus / broken reference / boring object
 
     Tracks:
-      - "SHADOW"    : Sudden dimming / negative-difference star (isdiffpos == -1)
-      - "BLINDSPOT" : AI conflict, high entropy, or persistent blue fire (TDE/FBOT)
-      - "HYBRID"    : Matches both Shadow and Blindspot signals
+      - "SHADOW"    : Recent apparent-magnitude drop below the band's own baseline
+      - "BLINDSPOT" : Light-curve classifier genuinely confused (high entropy)
+      - "HYBRID"    : Both
     """
-    f = packed["features"]
-    (
-        neg_frac,
-        amp_mag,
-        rise_slope,
-        _fade_slope,
-        g_minus_r,
-        color_drift,
-        lc_entropy,
-        ai_disagreement,
-        timespan_days,
-        rb_median,
-    ) = [float(x) for x in f]
-
+    fx = {name: float(v) for name, v in zip(FEATURE_NAMES, packed["features"])}
     stamp_cls = str(packed.get("stamp_top_class", "UNKNOWN"))
     stamp_prob = float(packed.get("stamp_top_prob", 0.0))
     lc_cls = str(packed.get("lc_top_class", "UNKNOWN"))
     lc_prob = float(packed.get("lc_top_prob", 0.0))
 
-    # 1. Hard quality vetos (junk / asteroids / single-night blips)
-    if rb_median < 0.55:
+    # 1. Hard quality vetos
+    if fx["rb_median"] < 0.55:
         return "REJECT", "low_real_bogus", []
-    if stamp_cls == "bogus" and stamp_prob >= 0.70:
-        return "REJECT", "stamp_bogus", []
-    if stamp_cls == "asteroid" and stamp_prob >= 0.70:
-        return "REJECT", "asteroid", []
-    if timespan_days < 0.25:
-        return "REJECT", "too_short", []
+    if stamp_cls in ("bogus", "asteroid") and stamp_prob >= 0.70:
+        return "REJECT", f"stamp_{stamp_cls}", []
+    # Most epochs failed the reference correction: moving star or saturated/blended reference
+    if float(packed.get("bad_corr_frac", 0.0)) > MAX_BAD_CORR_FRAC:
+        return "REJECT", "bad_reference_correction", []
 
-    # 2. Bonus byproduct datasets (instead of throwing interesting known classes away)
+    # 2. Bonus byproduct datasets
     if lc_cls == "E" and lc_prob >= 0.80:
         return "BYPRODUCT", "eclipsing_binary", ["EB_BYPRODUCT"]
-    if lc_cls in ("AGN", "QSO", "Blazar") and lc_prob >= 0.85 and amp_mag >= 0.75:
+    if lc_cls in AGN_CLASSES and lc_prob >= 0.85 and fx["amp_mag"] >= 0.75:
         return "BYPRODUCT", "agn_flare", ["AGN_BYPRODUCT"]
 
-    # 3. Track A — SHADOW (Sudden Dimming / Negative-Difference Star)
+    # 3. SHADOW: real drop against the band's own median baseline (quasars wander, they don't dip)
     shadow_tags: List[str] = []
-    if neg_frac >= 0.60 and amp_mag >= 0.50:
+    if lc_cls not in AGN_CLASSES and fx["dip_mag"] >= DIP_MIN_MAG and fx["dip_sigma"] >= DIP_MIN_SIGMA:
         shadow_tags.append("SHADOW_DIP")
-        if neg_frac >= 0.80 and amp_mag >= 1.00:
+        if fx["dip_mag"] >= DEEP_DIP_MAG:
             shadow_tags.append("DEEP_DIMMING")
 
-    # 4. Track B — BLINDSPOT (AI Confusion / Disagreement / Persistent Blue Fire)
-    blindspot_tags: List[str] = []
-    if ai_disagreement >= 0.60:
-        blindspot_tags.append("AI_CONFLICT")
-    if lc_entropy >= 0.85:
-        blindspot_tags.append("HIGH_ENTROPY")
-    if g_minus_r <= -0.10 and (rise_slope < -0.04 or color_drift <= 0.05):
-        blindspot_tags.append("BLUE_FIRE")
+    # 4. BLINDSPOT: light-curve classifier has no idea what this is
+    blindspot_tags: List[str] = ["HIGH_ENTROPY"] if fx["lc_entropy"] >= ENTROPY_MIN else []
 
-    # Reject textbook, super-obvious objects that everyone already reports
     if not shadow_tags and not blindspot_tags:
-        return "REJECT", "textbook_common", []
-
+        return "REJECT", "no_dip_no_confusion", []
     if shadow_tags and blindspot_tags:
         return "CANDIDATE", "HYBRID", shadow_tags + blindspot_tags
     if shadow_tags:

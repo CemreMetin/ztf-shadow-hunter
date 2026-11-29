@@ -19,6 +19,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from pipeline.catalog import NOVEL_LABEL
+from pipeline.features import FEATURE_NAMES
+
 plt.rcParams["toolbar"] = "None"
 
 
@@ -70,11 +73,11 @@ class ZTFWeirdTriage:
             f"ZTF Shadow & Blindspot Triage - {os.path.basename(self.npz_path)}"
         )
 
-        # Left: Light curve (g & r bands, positive vs negative alerts)
+        # Left: Light curve (g & r apparent magnitudes, marker = sign of the difference vs reference)
         self.ax_lc = self.fig.add_axes([0.06, 0.13, 0.50, 0.69], facecolor="#161b22")
         # Right-top: g - r color evolution
         self.ax_col = self.fig.add_axes([0.62, 0.51, 0.34, 0.31], facecolor="#161b22")
-        # Right-bottom: Weirdness & AI confusion horizontal bars
+        # Right-bottom: Dip, entropy & weirdness horizontal bars
         self.ax_bar = self.fig.add_axes([0.62, 0.13, 0.34, 0.29], facecolor="#161b22")
 
         self.hud = self.fig.text(
@@ -122,24 +125,21 @@ class ZTFWeirdTriage:
         dec = float(self.dec[self.idx])
         track = str(self.tracks[self.idx])
         tags = str(self.tags[self.idx])
-        f = self.features[self.idx]
-        neg_frac, amp_mag, rise_slope, _fade, g_minus_r, _drift, lc_ent, ai_dis, span_d, rb_med = [
-            float(x) for x in f
-        ]
+        fx = {name: float(v) for name, v in zip(FEATURE_NAMES, self.features[self.idx])}
         score = float(self.scores[self.idx])
         score_str = f"%{score * 100:.1f}" if np.isfinite(score) else "N/A"
 
         track_color = "#ff7b72" if track == "SHADOW" else ("#d2a8ff" if track == "HYBRID" else "#58a6ff")
         cat_status = str(self.catalog_status[self.idx])
-        cat_badge = "★ UNCATALOGED (NOT IN SIMBAD/VSX)" if cat_status == "UNCATALOGED" else cat_status
-        self.hud.set_color("#3fb950" if cat_status == "UNCATALOGED" else track_color)
+        is_novel = cat_status.startswith(NOVEL_LABEL)
+        self.hud.set_color("#3fb950" if is_novel else track_color)
         self.hud.set_text(
-            f"[{track}] {oid}  |  Weirdness: {score_str}  |  Catalog: {cat_badge}  |  ({self.idx + 1}/{self.total})"
+            f"[{track}] {oid}  |  Weirdness: {score_str}  |  Catalog: {cat_status}  |  ({self.idx + 1}/{self.total})"
         )
         self.subhud.set_text(
             f"Tags: {tags} | RA/Dec: {ra:.4f}, {dec:+.4f} | ndet: {int(self.ndet[self.idx])} | "
-            f"Amp: {amp_mag:.2f}m | Stamp AI: {self.stamp_cls[self.idx]}({self.stamp_prob[self.idx]*100:.0f}%) "
-            f"vs LC AI: {self.lc_cls[self.idx]}({self.lc_prob[self.idx]*100:.0f}%)"
+            f"Dip: {fx['dip_mag']:+.2f}m ({fx['dip_sigma']:.1f}σ) | Amp: {fx['amp_mag']:.2f}m | "
+            f"LC AI: {self.lc_cls[self.idx]}({self.lc_prob[self.idx]*100:.0f}%)"
         )
 
         # --- Left Panel: Light Curve ---
@@ -153,10 +153,10 @@ class ZTFWeirdTriage:
         valid = np.isfinite(dt) & np.isfinite(mag)
 
         specs = [
-            ((fid == 1) & (sign >= 0) & valid, "o", "#39c5cf", "g-band brightening (+)"),
-            ((fid == 1) & (sign < 0) & valid, "v", "#a371f7", "g-band DIMMING (-)"),
-            ((fid == 2) & (sign >= 0) & valid, "o", "#f0883e", "r-band brightening (+)"),
-            ((fid == 2) & (sign < 0) & valid, "v", "#ff4d6d", "r-band DIMMING (-)"),
+            ((fid == 1) & (sign >= 0) & valid, "o", "#39c5cf", "g (brighter than reference)"),
+            ((fid == 1) & (sign < 0) & valid, "v", "#a371f7", "g (fainter than reference)"),
+            ((fid == 2) & (sign >= 0) & valid, "o", "#f0883e", "r (brighter than reference)"),
+            ((fid == 2) & (sign < 0) & valid, "v", "#ff4d6d", "r (fainter than reference)"),
         ]
         for mask, marker, color, lbl in specs:
             if np.any(mask):
@@ -173,9 +173,9 @@ class ZTFWeirdTriage:
                 )
 
         self.ax_lc.invert_yaxis()  # Astronomy convention: smaller mag = brighter (up)
-        self.ax_lc.set_title("ZTF Light Curve (Up = Brighter | Down = Dimming)", color="#c9d1d9", fontsize=10)
+        self.ax_lc.set_title("ZTF Light Curve — magpsf_corr (Up = Brighter | Down = Dimming)", color="#c9d1d9", fontsize=10)
         self.ax_lc.set_xlabel("Days since first detection", color="#8b949e", fontsize=9)
-        self.ax_lc.set_ylabel("Brightness (mag)", color="#8b949e", fontsize=9)
+        self.ax_lc.set_ylabel("Apparent magnitude (reference-corrected)", color="#8b949e", fontsize=9)
         self.ax_lc.grid(True, color="#21262d", linestyle="--")
         self.ax_lc.tick_params(colors="#8b949e")
         self.ax_lc.legend(loc="best", facecolor="#0d1117", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8)
@@ -194,12 +194,12 @@ class ZTFWeirdTriage:
             self.ax_col.set_ylim(ylo, yhi)
         else:
             self.ax_col.text(
-                0.5, 0.5, f"No paired g-r epochs\n(Median g-r: {g_minus_r:+.2f})",
+                0.5, 0.5, f"No paired g-r epochs\n(Median g-r: {fx['g_minus_r']:+.2f})",
                 transform=self.ax_col.transAxes, ha="center", va="center", color="#8b949e", fontsize=9
             )
             self.ax_col.set_ylim(-0.8, 1.0)
 
-        self.ax_col.set_title("Color Evolution (g - r) | Blue Zone < 0 = Hot / TDE-FBOT", color="#c9d1d9", fontsize=9.5)
+        self.ax_col.set_title("Color Evolution (g - r, apparent mag) | < 0 = Blue / Hot", color="#c9d1d9", fontsize=9.5)
         self.ax_col.set_ylabel("g - r (mag)", color="#8b949e", fontsize=8.5)
         self.ax_col.grid(True, color="#21262d", linestyle="--")
         self.ax_col.tick_params(colors="#8b949e")
@@ -207,23 +207,22 @@ class ZTFWeirdTriage:
         # --- Right-Bottom Panel: Weirdness & AI Metrics ---
         self.ax_bar.clear()
         self.ax_bar.set_facecolor("#161b22")
-        labels = ["Real/Bogus", "AI Entropy", "AI Conflict", "Dimming (-)", "Weirdness"]
-        vals = [
-            rb_med,
-            lc_ent,
-            ai_dis,
-            neg_frac,
-            score if np.isfinite(score) else 0.0,
-        ]
+        # Bars are drawn on 0..1, the printed text keeps the real units
+        labels = ["Real/Bogus", "LC Entropy", "Dip σ (/10)", "Dip mag (/2)", "Weirdness"]
+        w = score if np.isfinite(score) else 0.0
+        vals = [fx["rb_median"], fx["lc_entropy"], fx["dip_sigma"] / 10.0, fx["dip_mag"] / 2.0, w]
+        texts = [f"{fx['rb_median']:.2f}", f"{fx['lc_entropy']:.2f}", f"{fx['dip_sigma']:.1f}σ",
+                 f"{fx['dip_mag']:+.2f} mag", f"{w * 100:.0f}%"]
+        vals = [float(np.clip(v, 0.0, 1.0)) for v in vals]
         colors = ["#3fb950", "#d29922", "#f78166", "#a371f7", "#58a6ff"]
         y_pos = np.arange(len(labels))
         self.ax_bar.barh(y_pos, vals, color=colors, height=0.6)
         self.ax_bar.set_yticks(y_pos)
         self.ax_bar.set_yticklabels(labels, color="#c9d1d9", fontsize=8.5)
         self.ax_bar.set_xlim(0.0, 1.05)
-        for yp, v in zip(y_pos, vals):
-            self.ax_bar.text(min(v + 0.02, 0.90), yp, f"{v*100:.0f}%", va="center", color="#c9d1d9", fontsize=8)
-        self.ax_bar.set_title("Anomaly & AI Signal Breakdown", color="#c9d1d9", fontsize=9.5)
+        for yp, v, txt in zip(y_pos, vals, texts):
+            self.ax_bar.text(min(v + 0.02, 0.85), yp, txt, va="center", color="#c9d1d9", fontsize=8)
+        self.ax_bar.set_title("Dip & Classifier Signal Breakdown", color="#c9d1d9", fontsize=9.5)
         self.ax_bar.grid(True, axis="x", color="#21262d", linestyle="--")
         self.ax_bar.tick_params(colors="#8b949e")
 
@@ -260,7 +259,7 @@ class ZTFWeirdTriage:
     def record_decision(self, label: str) -> None:
         if self.idx >= self.total:
             return
-        f = self.features[self.idx]
+        fx = {name: round(float(v), 3) for name, v in zip(FEATURE_NAMES, self.features[self.idx])}
         score = float(self.scores[self.idx]) if np.isfinite(self.scores[self.idx]) else -1.0
         self.decisions[self.idx] = {
             "oid": str(self.oids[self.idx]),
@@ -271,11 +270,7 @@ class ZTFWeirdTriage:
             "weirdness_score": round(score, 4),
             "ra": round(float(self.ra[self.idx]), 5),
             "dec": round(float(self.dec[self.idx]), 5),
-            "neg_frac": round(float(f[0]), 3),
-            "amp_mag": round(float(f[1]), 3),
-            "g_minus_r": round(float(f[4]), 3),
-            "lc_entropy": round(float(f[6]), 3),
-            "ai_disagreement": round(float(f[7]), 3),
+            **{k: fx[k] for k in ("dip_mag", "dip_sigma", "amp_mag", "g_minus_r", "lc_entropy")},
             "stamp_class": str(self.stamp_cls[self.idx]),
             "lc_class": str(self.lc_cls[self.idx]),
             "source_batch": os.path.basename(self.npz_path),

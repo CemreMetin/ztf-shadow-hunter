@@ -18,34 +18,43 @@ def build_cheat_sheet(out_path: str = "triage_cheat_sheet.png") -> Path:
 
     t = np.linspace(0, 30, 18)
 
-    # 1. Shadow Dipper (KEEP!)
+    # 1. Shadow Dipper (KEEP!): recent faint state well below the reference-image brightness
     ax = axes[0, 0]
     ax.set_facecolor("#161b22")
-    dip = 16.0 + 1.3 * np.exp(-0.5 * ((t - 15) / 3.2) ** 2) + rng.normal(0, 0.04, size=len(t))
-    dip_r = 15.6 + 1.1 * np.exp(-0.5 * ((t - 15) / 3.2) ** 2) + rng.normal(0, 0.04, size=len(t))
-    ax.plot(t, dip, "v-", color="#a371f7", ms=7, label="g DIMMING (-)")
-    ax.plot(t, dip_r, "v-", color="#ff4d6d", ms=7, label="r DIMMING (-)")
+    ref_g, ref_r = 16.0, 15.6
+    bump = 1.3 * np.exp(-0.5 * ((t - 22) / 3.2) ** 2)
+    g_dip = ref_g + 0.15 * np.sin(t / 2.0) + bump + rng.normal(0, 0.04, size=len(t))
+    r_dip = ref_r + 0.12 * np.sin(t / 2.0) + 0.85 * bump + rng.normal(0, 0.04, size=len(t))
+    for mag, ref, col, band in ((g_dip, ref_g, "#a371f7", "g"), (r_dip, ref_r, "#ff4d6d", "r")):
+        fainter = mag > ref
+        ax.plot(t[fainter], mag[fainter], "v", color=col, ms=7, label=f"{band} fainter than reference")
+        ax.plot(t[~fainter], mag[~fainter], "o", color=col, ms=5, alpha=0.7)
+        ax.axhline(ref, color=col, ls="--", lw=1, alpha=0.6)
     ax.invert_yaxis()
-    ax.set_title("[VERIFY / FLAG] SHADOW DIPPER (Sudden Dimming Star)", color="#a371f7", fontsize=10.5, fontweight="bold")
+    ax.set_title("[VERIFY / FLAG] SHADOW DIPPER (Real Dimming Star)", color="#a371f7", fontsize=10.5, fontweight="bold")
     ax.text(
-        0.03, 0.08,
-        "Downward triangles (isdiffpos = -1) drop sharply.\nDust clouds, giant rings, or Tabby's Star analogs.",
+        0.03, 0.06,
+        "Dashed = brightness in the reference image (the star's usual level).\n"
+        "Recent points >= 0.5 mag AND >= 3 sigma below it = SHADOW_DIP.",
         transform=ax.transAxes, color="#c9d1d9", fontsize=8.5,
         bbox=dict(facecolor="#0d1117", edgecolor="#30363d"),
     )
 
-    # 2. Blue Fire / TDE / FBOT (KEEP!)
+    # 2. Reference trap (REJECT!): constantly "fainter than reference" but flat in real brightness
     ax = axes[0, 1]
     ax.set_facecolor("#161b22")
-    g_bf = 19.8 - 2.6 * np.exp(-np.abs(t - 6) / 7.0) + rng.normal(0, 0.05, size=len(t))
-    r_bf = g_bf + 0.45 + rng.normal(0, 0.04, size=len(t))  # g brighter than r -> g - r < 0 (blue!)
-    ax.plot(t, g_bf, "o-", color="#39c5cf", ms=6, label="g brightening (brighter)")
-    ax.plot(t, r_bf, "o-", color="#f0883e", ms=6, label="r brightening")
+    ref_bright = 15.2
+    g_flat = 16.4 + rng.normal(0, 0.03, size=len(t))
+    r_flat = 15.9 + rng.normal(0, 0.03, size=len(t))
+    ax.plot(t, g_flat, "v", color="#a371f7", ms=6, label="g (every point fainter than reference)")
+    ax.plot(t, r_flat, "v", color="#ff4d6d", ms=6, label="r")
+    ax.axhline(ref_bright, color="#8b949e", ls="--", lw=1)
     ax.invert_yaxis()
-    ax.set_title("[VERIFY / CHECK TNS] BLUE FIRE (TDE / FBOT Candidate)", color="#58a6ff", fontsize=10.5, fontweight="bold")
+    ax.set_title("[REJECT] Reference Trap (old SN / moving star)", color="#f85149", fontsize=10.5, fontweight="bold")
     ax.text(
-        0.03, 0.08,
-        "Fast rise and g-band stays ABOVE r-band (g - r < 0).\nStays hot and blue instead of cooling like a normal SN.",
+        0.03, 0.45,
+        "Flat apparent magnitude, yet always below a bright reference.\n"
+        "Reference shot while an old SN was on, or a fast star moved away.",
         transform=ax.transAxes, color="#c9d1d9", fontsize=8.5,
         bbox=dict(facecolor="#0d1117", edgecolor="#30363d"),
     )
@@ -86,7 +95,7 @@ def build_cheat_sheet(out_path: str = "triage_cheat_sheet.png") -> Path:
         ax.grid(True, color="#21262d", linestyle="--")
         ax.tick_params(colors="#8b949e")
         ax.set_xlabel("Days since first alert", color="#8b949e", fontsize=8.5)
-        ax.set_ylabel("Brightness (mag)", color="#8b949e", fontsize=8.5)
+        ax.set_ylabel("Apparent magnitude (magpsf_corr)", color="#8b949e", fontsize=8.5)
         ax.legend(loc="upper right", facecolor="#0d1117", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8)
 
     plt.tight_layout(rect=[0, 0, 1, 0.94])
