@@ -1,0 +1,2 @@
+oid,ra,dec,ndet,lc_class,lc_prob,amp_mag,dip_mag,catalog_status,discovered_utc
+ZTF20acriagp,65.14855,6.32133,347,CV/Nova,0.148,0.291,-0.466,NO_VSX_TNS_MATCH | SIMBAD:AGN (Gaia DR3 3285083148836389760),2026-11-29
