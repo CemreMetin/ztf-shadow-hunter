@@ -13,6 +13,7 @@ import glob
 import os
 import sys
 import webbrowser
+from datetime import datetime, timezone
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -85,7 +86,7 @@ class ZTFWeirdTriage:
         self.fig.text(
             0.06,
             0.03,
-            "[Right] Verify  |  [Down] Reject  |  [Up] Flag  |  [Left] Undo  |  [o] Open ALeRCE+Legacy+TNS+VSX  |  [q] Save & Quit",
+            "[Right] Verify | [Down] Reject | [Up] Flag | [Left] Undo | [s] Save PNG | [o] Web | [q] Quit",
             color="#8b949e",
             fontsize=9,
             family="monospace",
@@ -228,6 +229,18 @@ class ZTFWeirdTriage:
 
         self.fig.canvas.draw_idle()
 
+    def save_snapshot(self) -> None:
+        if self.idx >= self.total:
+            return
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        snap_dir = os.path.join("journal", day)
+        os.makedirs(snap_dir, exist_ok=True)
+        oid = str(self.oids[self.idx])
+        track = str(self.tracks[self.idx])
+        out_path = os.path.join(snap_dir, f"{oid}_{track}.png")
+        self.fig.savefig(out_path, dpi=160, facecolor=self.fig.get_facecolor())
+        print(f"[SNAP] Grafik kaydedildi -> {out_path}")
+
     def open_in_browser(self) -> None:
         if self.idx >= self.total:
             return
@@ -316,6 +329,8 @@ class ZTFWeirdTriage:
             self.undo()
         elif event.key == "o":
             self.open_in_browser()
+        elif event.key == "s":
+            self.save_snapshot()
         elif event.key in ("q", "escape"):
             self.save_decisions()
             plt.close(self.fig)

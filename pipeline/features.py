@@ -170,7 +170,17 @@ def extract_features_and_pack(
     rb = df["rb"].fillna(0.75).to_numpy(dtype=np.float64)
 
     neg_frac = float(np.mean(signs == -1))
-    amp_mag = float(np.max(mag) - np.min(mag))
+    # Band-wise amplitude so a static red star's constant (g - r) offset isn't mistaken for variability
+    band_amps = []
+    for band_id in (1, 2):
+        b_mag = mag[fid == band_id]
+        if b_mag.size >= 2:
+            # Use 5th-95th percentile when enough points exist to ignore single-epoch glitches
+            if b_mag.size >= 8:
+                band_amps.append(float(np.percentile(b_mag, 95) - np.percentile(b_mag, 5)))
+            else:
+                band_amps.append(float(np.max(b_mag) - np.min(b_mag)))
+    amp_mag = float(max(band_amps)) if band_amps else float(np.max(mag) - np.min(mag))
     timespan_days = float(mjd[-1] - mjd[0])
     rb_median = float(np.median(rb))
 
