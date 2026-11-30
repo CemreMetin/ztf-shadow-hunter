@@ -59,14 +59,17 @@ def caption(result: Dict[str, object], track: str, dip_mag: float) -> str:
     return "\n".join(lines)[:1024]
 
 
+def telegram_post(token: str, method: str, data: Dict[str, str], field: str, path: object) -> None:
+    with open(path, "rb") as fh:  # type: ignore[arg-type]
+        resp = requests.post(f"https://api.telegram.org/bot{token}/{method}", data=data, files={field: fh}, timeout=60)
+    if not resp.ok:
+        # Telegram's description (e.g. "chat not found") is the diagnosis; the URL would only show the masked token
+        raise RuntimeError(f"Telegram {method} {resp.status_code}: {resp.text[:300]}")
+
+
 def send_telegram(token: str, chat_id: str, result: Dict[str, object], text: str) -> None:
-    base = f"https://api.telegram.org/bot{token}"
-    with open(result["png"], "rb") as fh:  # type: ignore[arg-type]
-        requests.post(f"{base}/sendPhoto", data={"chat_id": chat_id, "caption": text},
-                      files={"photo": fh}, timeout=60).raise_for_status()
-    with open(result["draft"], "rb") as fh:  # type: ignore[arg-type]
-        requests.post(f"{base}/sendDocument", data={"chat_id": chat_id},
-                      files={"document": fh}, timeout=60).raise_for_status()
+    telegram_post(token, "sendPhoto", {"chat_id": chat_id, "caption": text}, "photo", result["png"])
+    telegram_post(token, "sendDocument", {"chat_id": chat_id}, "document", result["draft"])
 
 
 def main(batch_path: Path) -> None:
