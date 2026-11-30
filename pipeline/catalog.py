@@ -11,9 +11,10 @@ from typing import Dict, List, Optional
 
 import requests
 
+# CDS /simbad/ answered 404 and Harvard timed out in Nov 2026; the IDIA mirror answers, CDS stays as fallback
 SIMBAD_TAP_URLS = (
-    "https://simbad.u-strasbg.fr/simbad/sim-tap/sync",
-    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+    "https://simbad.idia.ac.za/simbad/sim-tap/sync",
+    "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
 )
 # CDS asu-tsv answered 404 in Nov 2026, so the Harvard mirror goes first
 VIZIER_URLS = (
@@ -45,9 +46,9 @@ def service_health_lines() -> List[str]:
 
 
 def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[str]:
-    """Return 'SIMBAD:otype (name)' or None; raise if every mirror fails."""
+    """Return 'SIMBAD:otype (name) refs=N' (N = papers citing it) or None; raise if every mirror fails."""
     adql = (
-        f"SELECT TOP 1 main_id, otype FROM basic "
+        f"SELECT TOP 1 main_id, otype, nbref FROM basic "
         f"WHERE CONTAINS(POINT('ICRS', ra, dec), "
         f"CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {radius_arcsec / 3600.0:.6f})) = 1"
     )
@@ -61,7 +62,7 @@ def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional
             )
             resp.raise_for_status()
             rows = resp.json().get("data", [])
-            return f"SIMBAD:{rows[0][1]} ({rows[0][0]})" if rows else None
+            return f"SIMBAD:{rows[0][1]} ({rows[0][0]}) refs={rows[0][2] or 0}" if rows else None
         except Exception as exc:
             last_err = exc
     raise RuntimeError(f"SIMBAD query failed: {last_err}")
@@ -201,6 +202,7 @@ def self_check() -> None:
     assert known_byproduct_kind("VSX:EA/RS (X)") == "eclipsing_binary"
     assert known_byproduct_kind("VSX:NL:+E (ZTF17aaaciwj)") is None
     assert known_byproduct_kind("VSX:ELL (X)") is None
+    assert known_byproduct_kind("NO_VSX_TNS_MATCH | SIMBAD:QSO (US 3297) refs=12") == "agn_flare"
     print("catalog self-check OK")
 
 

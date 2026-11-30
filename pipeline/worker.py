@@ -34,8 +34,10 @@ BYPRODUCT_CSV = {
 OUT_DIR = Path("pending_candidates")
 
 LOOKBACK_DAYS = int(os.environ.get("ZTF_LOOKBACK_DAYS", "14"))
-MAX_PER_QUERY = int(os.environ.get("ZTF_MAX_PER_QUERY", "60"))
+MAX_PER_QUERY = int(os.environ.get("ZTF_MAX_PER_QUERY", "400"))
 MAX_CANDIDATES_PER_NIGHT = int(os.environ.get("ZTF_MAX_CANDIDATES", "60"))
+# Stop scanning in time to save the batch; the workflow timeout must stay above this
+SCAN_BUDGET_S = 60.0 * float(os.environ.get("ZTF_SCAN_BUDGET_MIN", "45"))
 RESCAN_DAYS = 30.0
 
 
@@ -55,11 +57,11 @@ def load_seen() -> Dict[str, float]:
     return {}
 
 
-def save_seen(seen: Dict[str, float], max_items: int = 15000) -> None:
-    """Keep the most recently scanned max_items objects."""
+def save_seen(seen: Dict[str, float], mjd_now: float) -> None:
+    """Keep only objects still inside the rescan window; older ones are due again anyway."""
     SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    newest = dict(sorted(seen.items(), key=lambda kv: kv[1])[-max_items:])
-    SEEN_FILE.write_text(json.dumps(newest, indent=1, sort_keys=True), encoding="utf-8")
+    recent = {oid: mjd for oid, mjd in seen.items() if mjd_now - mjd < RESCAN_DAYS}
+    SEEN_FILE.write_text(json.dumps(recent, indent=1, sort_keys=True), encoding="utf-8")
 
 
 def append_csv(path: Path, rows: List[Dict[str, Any]]) -> None:
@@ -87,25 +89,41 @@ def safe_query_objects(client: Alerce, **kwargs: Any) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def class_page_count(client: Alerce, query: Dict[str, Any]) -> int:
+    """Pages available for this query (1 if the count fails, i.e. the newest slice only)."""
+    try:
+        total = int(client.query_objects(format="json", count=True, **{**query, "page_size": 1})["total"])
+    except Exception as exc:
+        print(f"[WARN] {query.get('class_name')} sayimi alinamadi: {exc}")
+        return 1
+    return max(1, -(-total // int(query["page_size"])))
+
+
 def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
     """Gather recently active ZTF variable stars from ALeRCE."""
     mjd_start = mjd_now - LOOKBACK_DAYS
     frames: List[pd.DataFrame] = []
+    rng = np.random.default_rng(int(mjd_now))
 
     # Active variable stars with a real history (>= 10 detections) to build a baseline from
     for cls_name in ("YSO", "Periodic-Other", "CV/Nova"):
-        frames.append(
-            safe_query_objects(
-                client,
-                classifier="lc_classifier",
-                class_name=cls_name,
-                ndet=[10, 3000],
-                lastmjd=[mjd_start, mjd_now],
-                order_by="lastmjd",
-                order_mode="DESC",
-                page_size=MAX_PER_QUERY,
-            )
+        query = dict(
+            classifier="lc_classifier",
+            class_name=cls_name,
+            ndet=[10, 3000],
+            lastmjd=[mjd_start, mjd_now],
+            order_by="lastmjd",
+            order_mode="DESC",
+            page_size=MAX_PER_QUERY,
         )
+        # Tens of thousands are active per class: a day-seeded random page reaches the whole pool,
+        # not just the same newest slice every night
+        page = int(rng.integers(1, class_page_count(client, query) + 1))
+        df = safe_query_objects(client, page=page, **query)
+        if df.empty and page > 1:
+            df = safe_query_objects(client, page=1, **query)
+        print(f"[INFO] {cls_name}: sayfa {page}, {len(df)} nesne")
+        frames.append(df)
 
     non_empty = [f for f in frames if not f.empty and "oid" in f.columns]
     if not non_empty:
@@ -151,6 +169,7 @@ def run_nightly_worker() -> None:
 
     print(f"[INFO] Toplam benzersiz havuz: {len(pool)} nesne")
 
+    t0 = time.monotonic()
     kept: List[Dict[str, Any]] = []
     byproducts: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in BYPRODUCT_CSV}
     n_scanned = 0
@@ -159,6 +178,9 @@ def run_nightly_worker() -> None:
 
     for _, row in pool.iterrows():
         if len(kept) >= MAX_CANDIDATES_PER_NIGHT:
+            break
+        if time.monotonic() - t0 > SCAN_BUDGET_S:
+            print(f"[INFO] Tarama butcesi doldu ({SCAN_BUDGET_S / 60:.0f} dk); kalanlar sonraki gecelere.")
             break
 
         oid = str(row["oid"])
@@ -274,7 +296,7 @@ def run_nightly_worker() -> None:
     for line in service_health_lines():
         print(f"  {line}")
 
-    save_seen(seen)
+    save_seen(seen, mjd_now)
     print(
         f"[OZET] Taranan: {n_scanned} | Aday: {len(kept)} | "
         f"Yan urun: { {k: len(v) for k, v in byproducts.items()} } | Elenen: {rejected_counts}"

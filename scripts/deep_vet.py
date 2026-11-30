@@ -275,8 +275,8 @@ def offsets_report(dr: pd.DataFrame, alerts: pd.DataFrame) -> List[str]:
     return lines
 
 
-def catalog_report(ra: float, dec: float, gmag: float) -> Tuple[List[str], List[str]]:
-    """(lines, statuses) with MATCH / NO_MATCH_IN_SCOPE / OUT_OF_SCOPE / FAILED per catalog."""
+def catalog_report(ra: float, dec: float, gmag: float) -> Tuple[List[str], Dict[str, str]]:
+    """(lines, {catalog: status}) with MATCH / NO_MATCH_IN_SCOPE / OUT_OF_SCOPE / FAILED per catalog."""
     def gaia_vari():
         rows, err = query("Source", "I/358/varisum", ra, dec, ID_RADIUS, 1)
         if err:
@@ -299,7 +299,7 @@ def catalog_report(ra: float, dec: float, gmag: float) -> Tuple[List[str], List[
         ("Gaia DR3 vari", gaia_vari),
         ("ASAS-SN vari", asassn),
     ]
-    lines, states = [], []
+    lines, states = [], {}
     for name, fn in checks:
         scope = scope_state(name, gmag, dec)
         try:
@@ -308,7 +308,7 @@ def catalog_report(ra: float, dec: float, gmag: float) -> Tuple[List[str], List[
         except Exception as exc:
             state = f"FAILED ({str(exc)[:80]})"
         lines.append(f"- **{name}:** `{state}`")
-        states.append(state)
+        states[name] = state
     return lines, states
 
 
@@ -448,7 +448,8 @@ def plot(dr: pd.DataFrame, alerts: pd.DataFrame, oid: str, out: Path) -> Dict[st
 
 # ---------- main ----------
 
-def main(oid: str) -> None:
+def main(oid: str) -> Optional[Dict[str, object]]:
+    """Vet one object; returns {oid, ra, dec, states, flags, png, draft}, or None without ZTF DR data."""
     client = Alerce()
     obj = client.query_object(oid, format="json")
     ra, dec = float(obj["meanra"]), float(obj["meandec"])
@@ -460,7 +461,7 @@ def main(oid: str) -> None:
     dr, alerts = fetch_dr(ra, dec), fetch_alerts(client, oid)
     if dr.empty:
         print("[ERR] no ZTF DR data within 1.5\"")
-        return
+        return None
     dr["bjd"], alerts["bjd"] = bjd_tdb(dr["mjd"].values, coord), bjd_tdb(alerts["mjd"].values, coord)
     print(f"[INFO] DR: {dr['dr_oid'].nunique()} oids, {len(dr)} catflags=0 pts | alerts: {len(alerts)}")
 
@@ -528,6 +529,7 @@ def main(oid: str) -> None:
     for line in cat_lines + id_lines + lc_lines + off_lines:
         print(line.encode("ascii", "replace").decode())
     print(f"[OK] {draft} | {png} ({png.stat().st_size / 1e6:.2f} MB)")
+    return {"oid": oid, "ra": ra, "dec": dec, "states": states, "flags": flags, "png": png, "draft": draft}
 
 
 if __name__ == "__main__":

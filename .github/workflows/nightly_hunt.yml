@@ -12,7 +12,7 @@ permissions:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75  # worker stops itself at ZTF_SCAN_BUDGET_MIN and still saves; vetting takes ~10 min
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,11 +37,22 @@ jobs:
           python -c "import pipeline.catalog as c; c.self_check()"
           python -c "import pipeline.worker"
           python scripts/deep_vet.py --self-check
+          python scripts/nightly_vet.py --self-check
 
       - name: Run Nightly Shadow & Blindspot Scan
+        env:
+          ZTF_SCAN_BUDGET_MIN: '40'
         run: python -m pipeline.worker
 
+      - name: Deep vet tonight's dippers and send strong ones to Telegram
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/nightly_vet.py
+
       - name: Commit nightly batch and byproducts
+        if: always()
         run: |
           git config --global user.name "ZTF Shadow Bot"
           git config --global user.email "bot@users.noreply.github.com"
