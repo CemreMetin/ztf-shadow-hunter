@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software or its vetting notes, please cite it as below."
+title: "ZTF Shadow & Blindspot Hunter"
+type: software
+authors:
+  - given-names: "Cemre Metin"
+    family-names: "Karademir"
+    orcid: "https://orcid.org/0009-0009-1407-9980"
+repository-code: "https://github.com/CemreMetin/ztf-shadow-hunter"
+url: "https://cemremetin.xyz"
+license: MIT

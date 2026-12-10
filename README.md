@@ -51,9 +51,15 @@ flowchart TD
 
 ### Does It Actually Work? (`scripts/benchmark_recall.py`)
 
-12 known dimming stars from AAVSO VSX (R CrB, UX Ori, VY Scl types) are replayed night by night through the physical dip detector with catalog vetos switched off, and 10 known traps (moving star, supernova-lit references, quasars, flat "always fainter" stars, a known eclipsing binary and dwarf nova) are run end to end. First result (2026-11-29): **Recall = 8/12**: all three misses that did dip ≥ 0.5 mag failed the 3σ test, because σ came from the MAD of all detections and the dips themselves inflated it (V0963 Mon dropped 2.77 mag and scored 2.6σ). After measuring σ on the quiet side only: **Recall = 9/12**, **False Positive Rejection = 10/10**. Still missed: ASASSN-V J0532 and IRAS 18551+1345 (σ just under 3 on the dip nights) and KR Aur (never 0.5 mag below its reference). The negatives are the same traps the vetos were built against, so 10/10 is an in-sample number.
+12 known dimming stars from AAVSO VSX (R CrB, UX Ori, VY Scl types) are replayed night by night through the physical dip detector with catalog vetos switched off, so these positive controls test the dimming rule, not the whole pipeline. 10 known traps (moving star, supernova-lit references, quasars, flat "always fainter" stars, a known eclipsing binary and dwarf nova) are run end to end. First result (2026-11-29): **Recall = 8/12**: all three misses that did dip ≥ 0.5 mag failed the 3σ test, because σ came from the MAD of all detections and the dips themselves inflated it (V0963 Mon dropped 2.77 mag and scored 2.6σ). After measuring σ on the quiet side only: **Recall = 9/12**, **False Positive Rejection = 10/10**. Twelve stars is a small sample, so 9/12 really means "somewhere between about half and nine in ten" (95% Wilson interval 0.47–0.91). Still missed: ASASSN-V J0532 and IRAS 18551+1345 (σ just under 3 on the dip nights) and KR Aur (never 0.5 mag below its reference). The negatives are the same traps the vetos were built against, so 10/10 is an in-sample number.
 
-Each candidate also links to **ASAS-SN** photometry (`o` in triage), an independent telescope to confirm a ZTF dip before submitting it to AAVSO VSX.
+Each candidate also links to **ASAS-SN** photometry (`o` in triage), an independent telescope to check a ZTF dip before submitting it to AAVSO VSX.
+
+### Where Things Stand (2026-12-10)
+
+In its first 10 nights (2026-11-29 to 2026-12-09, commit `f56f673`) the worker looked at 7,431 different ZTF objects, sent 227 already-known ones to the byproduct files (133 eclipsing binaries, 85 CVs, 9 AGN) and kept 208 candidate rows. I've scored 138 of those on Sundays so far; the other 70 are still waiting.
+
+Going through the survivors one at a time with `deep_vet.py`, mostly saying no, left a handful of variable-star candidates that are now with AAVSO VSX and OEJV. I'll name them here once someone other than me has looked at them. Until then, [docs/results/vetting_summary.md](docs/results/vetting_summary.md) has the counts, the benchmark details, what I threw out and why, and what this method can't rule out yet.
 
 ### Reading the Plots (`triage_cheat_sheet.png`)
 
@@ -129,9 +135,14 @@ python triage.py
 │   └── weirdness.py                     # Isolation Forest + domain weirdness scorer
 ├── scripts/
 │   ├── make_cheat_sheet.py              # Generates triage_cheat_sheet.png
-│   ├── benchmark_recall.py              # Recall + false-positive benchmark
-│   └── deep_vet.py                      # One-object deep vetting + VSX draft
+│   ├── benchmark_recall.py              # Positive-control recall + trap benchmark
+│   ├── deep_vet.py                      # One-object deep vetting + VSX draft
+│   ├── nightly_vet.py                   # Cloud deep vetting + optional Telegram alerts
+│   └── export_sunday_picks.py           # Exports static Sunday triage report & plots
+├── docs/results/
+│   └── vetting_summary.md               # Scan counts, benchmark, rejects & known limits
 ├── triage.py                            # Dark-mode keyboard candidate reviewer
+├── CITATION.cff                         # Citation metadata
 ├── requirements-worker.txt              # Lightweight CI dependencies
 └── requirements.txt                     # Full local environment (scikit-learn + matplotlib)
 ```
@@ -140,5 +151,6 @@ python triage.py
 
 ## Credits
 - Alert stream and broker APIs by **ZTF (Zwicky Transient Facility)** and **ALeRCE**.
-- Catalog cross-matching via **CDS SIMBAD**, **VizieR**, and **AAVSO VSX**.
-- Built as the spiritual sequel to [TESS Planet Hunter](https://github.com/CemreMetin/tess-planet-hunter), designed, debugged, and calibrated using **Google Antigravity**.
+- Catalog cross-matching via **CDS SIMBAD**, **VizieR**, **AAVSO VSX**, **TNS**, and **ESA Gaia DR3**.
+- Built as the spiritual sequel to [TESS Planet Hunter](https://github.com/CemreMetin/tess-planet-hunter) by [Cemre Metin Karademir](https://cemremetin.xyz) ([ORCID](https://orcid.org/0009-0009-1407-9980)).
+- Part of the code was written with AI coding assistants; the research questions, data vetting, interpretations, and mistakes are mine.
