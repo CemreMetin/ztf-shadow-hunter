@@ -26,6 +26,7 @@ Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 import argparse
 import datetime
+import html
 import json
 import os
 import shutil
@@ -84,28 +85,71 @@ def records(data):
     return {**data["stars"], **data.get("aperiodic", {})}
 
 
-def bundle_lines(state, data):
+CLASS_TR = {"EA": "Örten çift", "EB": "Yakın çift", "E": "Örten sistem", "VAR": "Sönükleşen yıldız", "YSO": "Genç yıldız"}
+
+
+def class_tr(rec):
+    return CLASS_TR.get(rec.get("class") or rec.get("type"), "Değişen yıldız")
+
+
+def tr_num(value, digits):
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def period_tr(rec):
+    return "düzensiz" if "fading_nights" in rec else f"{tr_num(rec['P'], 4)} gün"
+
+
+def progress_bar(done, target):
+    filled = min(10 * done // target, 10)  # rounds down: a full bar only when the package is full
+    return "[" + "█" * filled + "░" * (10 - filled) + "]"
+
+
+def package_number(state, data):
+    return state.get("active_bundle_number", data.get("bundle"))
+
+
+def package_progress(data):
     ready = data.get("ready_count", 0)
-    return (f"Bundle #{state.get('active_bundle_number', data.get('bundle'))}: {ready} / {data['target']} READY\n"
-            f"Yıllık Hedef: {state.get('submitted_total', 16) + ready} / {state.get('year_goal', 365)}")
+    return f"{ready} / {data['target']}  {progress_bar(ready, data['target'])}"
+
+
+def year_progress(state, data):
+    return f"{state.get('submitted_total', 16) + data.get('ready_count', 0)} / {state.get('year_goal', 365)}"
 
 
 def star_message(state, data, star, rec):
+    """Photo caption, Telegram HTML."""
     oid, ra, dec = star["oid"], star["ra"], star["dec"]
     if "fading_nights" in rec:
-        r = rec["r"]
-        body = [f"Sınıf: {rec['type']} (aperiyodik)", f"M = {r['M']:+.2f}, Q = {r['Q']:.2f}",
-                f"r: {r['min']:.2f}–{r['max']:.2f}", f"Sönük gece (r ve g): {rec['fading_nights']['g_confirmed']}"]
+        bright, faint = rec["r"]["min"], rec["r"]["max"]
+        trust = f"{rec['fading_nights']['g_confirmed']} gecede sönükleşme doğrulandı"
     else:
         zr = rec["bands"]["zr"]
-        first = zr["depth1"] / zr["depth1_err"] if zr["depth1_err"] else float("nan")
-        body = [f"Sınıf: {rec['class']}", f"P = {rec['P']:.7f} ± {rec['P_err_pub']:.2g} d",
-                f"r: {zr['max_mag_model']:.2f}–{zr['min_mag_model']:.2f}",
-                f"Birincil {first:.1f}σ, ikincil {rec['secondary_combined']['sigma']:.1f}σ"]
+        bright, faint = zr["max_mag_model"], zr["min_mag_model"]
+        second = rec["secondary_combined"]["sigma"]
+        if second >= 5:
+            trust = f"İkincil tutulma net ({tr_num(second, 1)}σ)"
+        else:
+            trust = f"Ana tutulma net ({tr_num(zr['depth1'] / zr['depth1_err'], 1)}σ)"
+    alerce = f"https://alerce.online/object/{oid}"
+    vsx = f"https://vsx.aavso.org/index.php?view=results.get&coords={ra:.5f}+{dec:+.5f}&format=d&size=10"
     return "\n".join([
-        "Yeni READY yıldız (otomatik inceleme)", f"{oid} | {star['jname']} | {star['const']}", *body, "",
-        bundle_lines(state, data), f"https://alerce.online/object/{oid}",
-        f"https://vsx.aavso.org/index.php?view=results.get&coords={ra:.5f}+{dec:+.5f}&format=d&size=10"])[:1024]
+        "✨ Yeni yıldız bulundu!", f"{oid} · {star['const']}", "",
+        f"• Tür: {class_tr(rec)}",
+        f"• Dönem: {period_tr(rec)} · Parlaklık: {tr_num(bright, 2)} – {tr_num(faint, 2)} kadir",
+        f"• Güvenirlik: {trust}", "",
+        f"📦 {package_number(state, data)}. Makale Paketi: {package_progress(data)}",
+        f"🎯 2027 Hedefi: {year_progress(state, data)}", "",
+        f'<a href="{html.escape(alerce)}">ALeRCE</a> · <a href="{html.escape(vsx)}">VSX</a>'])
+
+
+def package_full_message(state, data):
+    ready, target = data.get("ready_count", 0), data["target"]
+    return "\n".join([
+        f"🚀 ZTF · {package_number(state, data)}. Makale Paketi Doldu! ({ready} / {target})", "",
+        f"{ready} temiz yıldız hazır. Müsait olduğunda bilgisayardan makaleyi derleyebiliriz.",
+        f"🎯 Yıllık hedef: {year_progress(state, data)}"])
 
 
 def send_telegram(text, photo=None):
@@ -117,10 +161,11 @@ def send_telegram(text, photo=None):
     base = f"https://api.telegram.org/bot{token}/"
     if photo:
         with open(photo, "rb") as fh:
-            resp = requests.post(base + "sendPhoto", data={"chat_id": chat_id, "caption": text},
+            resp = requests.post(base + "sendPhoto", data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
                                  files={"photo": fh}, timeout=60)
     else:
-        resp = requests.post(base + "sendMessage", data={"chat_id": chat_id, "text": text[:4096]}, timeout=60)
+        resp = requests.post(base + "sendMessage", data={"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML"},
+                             timeout=60)
     if not resp.ok:
         raise RuntimeError(f"Telegram {resp.status_code}: {resp.text[:300]}")
     return True
@@ -327,9 +372,7 @@ def announce(qdir, mods, state, data, dry_run):
             write_data(qdir, data)
     ready = data.get("ready_count", 0)
     if ready >= data["target"] and not state.get("bundle_alerted"):
-        number = state.get("active_bundle_number", data.get("bundle"))
-        text = (f"🚀 BUNDLE #{number} TAMAMLANDI ({ready}/{data['target']} READY)! Makale derlemeye hazır.\n\n"
-                f"{bundle_lines(state, data)}")
+        text = package_full_message(state, data)
         if dry_run:
             print(f"\n--- DRY RUN ---\n{text}\n")
         elif send_telegram(text):
@@ -344,6 +387,7 @@ def self_check():
     assert periodic_status([True, False, True, True], {}) == "HOLD"
     assert periodic_status([False, False, True, True], {}) is None
     assert fallback_status("REJECT", 0.031) == "HOLD" and fallback_status("READY", 0.085) == "READY"
+    assert progress_bar(9, 16) == "[█████░░░░░]" and progress_bar(17, 16) == "[" + "█" * 10 + "]"
     _, aperiodic, _, report = load_modules(QUEUE_DIR)
     data = read_json(QUEUE_DIR / "BUNDLE2_ANALYSIS.json")
     cats = read_json(QUEUE_DIR / "BUNDLE2_CATALOGS.json")

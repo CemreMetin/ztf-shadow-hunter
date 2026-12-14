@@ -9,7 +9,11 @@ import argparse
 import datetime
 import sys
 
-from auto_bundle_vet import QUEUE_DIR, bundle_lines, read_json, records, send_telegram, utc_now
+from auto_bundle_vet import (QUEUE_DIR, class_tr, package_number, package_progress, period_tr, read_json, records,
+                             send_telegram, utc_now, year_progress)
+
+MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+          "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
 
 
 def build_message(state, data, today):
@@ -24,12 +28,22 @@ def build_message(state, data, today):
         elif rec.get("status") == "READY" and oid in queue:
             added = rec.get("auto", {}).get("ready_utc") or queue[oid]["discovered_utc"]
             if added > since:
-                new.append(f"• {oid} ({queue[oid]['const']}, {rec.get('class') or rec.get('type')})")
+                new.append(f"• {oid} · {queue[oid]['const']} ({class_tr(rec)}, {period_tr(rec)})")
     waiting = sum(oid not in records(data) for oid in queue)
-    return "\n".join([
-        "Haftalık ZTF özeti", "", f"Son 7 günde yeni READY: {len(new)}", *new, f"HOLD bekleyen: {hold}",
-        f"Otomatik analiz edilemeyen (elle bakılacak): {stuck}",
-        f"Analiz sırasında bekleyen: {waiting}", "", bundle_lines(state, data)])[:4096]
+    lines = [f"✨ ZTF · Haftalık Özet ({today.day} {MONTHS[today.month - 1]})", ""]
+    if new:
+        lines += [f"Bu hafta {len(new)} yeni yıldız eklendi:", *new]
+    else:
+        lines += ["Bu hafta yeni yıldız çıkmadı, tarama sürüyor."]
+    lines.append("")
+    for count, label in ((hold, "⏳ İnceleme bekleyen"), (stuck, "🔍 Elle bakılacak"), (waiting, "🕒 Sırada bekleyen")):
+        if count:
+            lines.append(f"{label}: {count} yıldız")
+    lines += [f"📦 {package_number(state, data)}. Paket: {package_progress(data)}",
+              f"🎯 Yıllık hedef: {year_progress(state, data)}"]
+    if data.get("ready_count", 0) < data["target"]:
+        lines += ["", "Şimdilik yapacağın bir şey yok, av devam ediyor."]
+    return "\n".join(lines)[:4096]
 
 
 def main():
