@@ -1,0 +1,36 @@
+name: Sunday ZTF Digest
+
+on:
+  schedule:
+    # Pazar 09:00 UTC (12:00 TR)
+    - cron: '0 9 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout private queue data
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO || 'CemreMetin/ztf-shadow-hunter-data' }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: journal/oejv_queue
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Send weekly digest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          pip install requests
+          python scripts/weekly_telegram_digest.py

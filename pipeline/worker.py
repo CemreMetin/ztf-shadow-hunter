@@ -103,7 +103,8 @@ def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
     """Gather recently active ZTF variable stars from ALeRCE."""
     mjd_start = mjd_now - LOOKBACK_DAYS
     frames: List[pd.DataFrame] = []
-    rng = np.random.default_rng(int(mjd_now))
+    slot = int(mjd_now * 2)  # half-day: the morning and evening runs draw different pages
+    rng = np.random.default_rng(slot)
 
     # Active variable stars with a real history (>= 10 detections) to build a baseline from
     for cls_name in ("YSO", "Periodic-Other", "CV/Nova"):
@@ -116,7 +117,7 @@ def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
             order_mode="DESC",
             page_size=MAX_PER_QUERY,
         )
-        # Tens of thousands are active per class: a day-seeded random page reaches the whole pool,
+        # Tens of thousands are active per class: a slot-seeded random page reaches the whole pool,
         # not just the same newest slice every night
         page = int(rng.integers(1, class_page_count(client, query) + 1))
         df = safe_query_objects(client, page=page, **query)
@@ -131,8 +132,8 @@ def harvest_candidate_pool(client: Alerce, mjd_now: float) -> pd.DataFrame:
 
     combined = pd.concat(non_empty, ignore_index=True)
     combined = combined.drop_duplicates(subset=["oid"])
-    # Shuffle deterministically by day so the class pools are sampled evenly
-    combined = combined.sample(frac=1.0, random_state=int(mjd_now)).reset_index(drop=True)
+    # Shuffle deterministically by slot so the class pools are sampled evenly
+    combined = combined.sample(frac=1.0, random_state=slot).reset_index(drop=True)
     return combined
 
 
@@ -259,7 +260,7 @@ def run_nightly_worker() -> None:
     # Save compact .npz batch for local AI scoring & Sunday triage
     if kept:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H")
         out_path = OUT_DIR / f"batch_{stamp}.npz"
 
         np.savez_compressed(

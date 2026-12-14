@@ -1,0 +1,402 @@
+"""Vet every queued star that has no analysis yet and announce the new READY ones on Telegram.
+
+The measurements and thresholds are those of journal/oejv_queue (a private repo in CI, so no star is named here).
+What this script adds, and what makes these verdicts automatic rather than blind:
+  period   : if the blind period shows no secondary (< 5 sigma) and the fit at 2P has two r depths
+             differing by >= 5 sigma, the period is 2P.
+  periodic : all four bundle2_report criteria and every novelty catalog empty -> READY;
+             a clean fold on >= 5 eclipse nights that fails anything else -> HOLD;
+             otherwise the star goes through the bundle2_aperiodic rule (READY / HOLD / REJECT).
+  quiet    : that rule may not give READY or REJECT to a star whose primary-field r robust scatter is below
+             0.06 mag: it is steady between fadings, so it is probably an eclipser seen on too few nights (HOLD).
+             The threshold was chosen after seeing the data (clean eclipsers <= 0.053, the two aperiodic
+             stars 0.085 and 0.107 mag); a thinned deep EA was rejected without it.
+  class    : no confirmed secondary -> E; r-band a2 >= 0.02 mag at >= 5 sigma -> EB; else EA.
+There is no TESS test here, so a P / 2P ambiguity stays HOLD.
+A failed catalog query records nothing (the star is retried next run); a star that cannot be analysed
+is recorded as PENDING with the reason. Neither is ever a reject.
+
+Usage:
+    python scripts/auto_bundle_vet.py [--dry-run] [--max-stars 4]
+    python scripts/auto_bundle_vet.py --self-check
+
+--dry-run works on a temporary copy of the queue folder and prints the messages instead of sending them.
+Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+"""
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+QUEUE_DIR = ROOT / "journal" / "oejv_queue"
+NOVELTY = ("VSX", "SIMBAD", "TNS", "Gaia_vclass", "Gaia_veb", "vanRoestel2026", "RebassaMansergas2025")
+REQUIRED = ("Gaia_cone20", "Gaia_qso", "AllWISE", *NOVELTY)
+QUIET_MAG = 0.06
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_state(qdir, state):
+    (qdir / "QUEUE_STATUS.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def write_data(qdir, data):
+    (qdir / "BUNDLE2_ANALYSIS.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+# ---------- pure logic ----------
+
+def periodic_status(passed, catalog):
+    """READY / HOLD for an eclipsing fold, None when the star belongs to the aperiodic rule."""
+    if all(passed):
+        return "READY" if all(catalog[k] == "NO_MATCH_IN_SCOPE" for k in NOVELTY) else "HOLD"
+    return "HOLD" if passed[0] and passed[3] else None
+
+
+def fallback_status(status, scatter):
+    """A steady star with rare fadings is never decided by the aperiodic rule."""
+    return "HOLD" if scatter < QUIET_MAG else status
+
+
+def auto_class(rec):
+    if rec["secondary_combined"]["sigma"] < 5 and rec.get("tess", {}).get("verdict") != "READY_P":
+        return "E"
+    r = rec["bands"]["zr"]
+    return "EB" if r["a2"] >= 0.02 and r["a2"] >= 5 * r["a2_err"] else "EA"
+
+
+def records(data):
+    return {**data["stars"], **data.get("aperiodic", {})}
+
+
+def bundle_lines(state, data):
+    ready = data.get("ready_count", 0)
+    return (f"Bundle #{state.get('active_bundle_number', data.get('bundle'))}: {ready} / {data['target']} READY\n"
+            f"Yıllık Hedef: {state.get('submitted_total', 16) + ready} / {state.get('year_goal', 365)}")
+
+
+def star_message(state, data, star, rec):
+    oid, ra, dec = star["oid"], star["ra"], star["dec"]
+    if "fading_nights" in rec:
+        r = rec["r"]
+        body = [f"Sınıf: {rec['type']} (aperiyodik)", f"M = {r['M']:+.2f}, Q = {r['Q']:.2f}",
+                f"r: {r['min']:.2f}–{r['max']:.2f}", f"Sönük gece (r ve g): {rec['fading_nights']['g_confirmed']}"]
+    else:
+        zr = rec["bands"]["zr"]
+        first = zr["depth1"] / zr["depth1_err"] if zr["depth1_err"] else float("nan")
+        body = [f"Sınıf: {rec['class']}", f"P = {rec['P']:.7f} ± {rec['P_err_pub']:.2g} d",
+                f"r: {zr['max_mag_model']:.2f}–{zr['min_mag_model']:.2f}",
+                f"Birincil {first:.1f}σ, ikincil {rec['secondary_combined']['sigma']:.1f}σ"]
+    return "\n".join([
+        "Yeni READY yıldız (otomatik inceleme)", f"{oid} | {star['jname']} | {star['const']}", *body, "",
+        bundle_lines(state, data), f"https://alerce.online/object/{oid}",
+        f"https://vsx.aavso.org/index.php?view=results.get&coords={ra:.5f}+{dec:+.5f}&format=d&size=10"])[:1024]
+
+
+def send_telegram(text, photo=None):
+    """True when sent. False without credentials; raises when Telegram refuses."""
+    token, chat_id = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not (token and chat_id):
+        print("[WARN] TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID tanimli degil; mesaj gonderilmedi.")
+        return False
+    base = f"https://api.telegram.org/bot{token}/"
+    if photo:
+        with open(photo, "rb") as fh:
+            resp = requests.post(base + "sendPhoto", data={"chat_id": chat_id, "caption": text},
+                                 files={"photo": fh}, timeout=60)
+    else:
+        resp = requests.post(base + "sendMessage", data={"chat_id": chat_id, "text": text[:4096]}, timeout=60)
+    if not resp.ok:
+        raise RuntimeError(f"Telegram {resp.status_code}: {resp.text[:300]}")
+    return True
+
+
+# ---------- analysis ----------
+
+def load_modules(qdir):
+    """Import the analysis scripts that live next to the data."""
+    sys.path[:0] = [str(qdir), str(ROOT), str(ROOT / "scripts")]
+    import bundle2_analysis as analysis
+    import bundle2_aperiodic as aperiodic
+    import bundle2_catalogs as catalogs
+    import bundle2_report as report
+    import pipeline.catalog
+    import sunday_oejv_sweep  # noqa: F401
+    # the catalog script picks its own mirrors at import; use the sweep's (CDS, then IDIA)
+    pipeline.catalog.VIZIER_URLS = (
+        "https://vizier.cds.unistra.fr/viz-bin/asu-tsv", "https://vizier.idia.ac.za/viz-bin/asu-tsv")
+    return analysis, aperiodic, catalogs, report
+
+
+def positive_control():
+    """A dead mirror must not read as "unknown star": VSX has to know RR Lyr."""
+    from sunday_oejv_sweep import RR_LYR
+    from pipeline.catalog import vizier_rows
+    try:
+        return bool(vizier_rows("B/vsx/vsx", *RR_LYR, 10.0, "_r", max_rows=1))
+    except RuntimeError:
+        return False
+
+
+def fetch_catalogs(qdir, catalogs, oid):
+    """Query and cache the catalogs; None if any required one failed."""
+    argv, sys.argv = sys.argv, ["bundle2_catalogs", oid]
+    try:
+        catalogs.main()
+    finally:
+        sys.argv = argv
+    cats = read_json(qdir / "BUNDLE2_CATALOGS.json")[oid]
+    failed = [k for k in (*REQUIRED, "neighbour_ZTF") if k in cats and cats[k]["status"] != "OK"]
+    if failed:
+        print(f"[WARN] katalog sorgusu basarisiz ({', '.join(failed)}); sonraki kosuda tekrar denenecek")
+        return None
+    return cats
+
+
+def fit_eclipses(analysis, report, oid):
+    analysis.PERIOD_FACTOR.pop(oid, None)
+    rec = analysis.analyse(oid)
+    if rec["secondary_combined"]["sigma"] < 5:
+        analysis.PERIOD_FACTOR[oid] = 2
+        doubled = analysis.analyse(oid)
+        diff, err = doubled["depth_difference"]["zr"]
+        if abs(diff) >= 5 * err:
+            rec = doubled
+    return rec
+
+
+def vet_star(mods, star, cats):
+    """('stars' | 'aperiodic', record) for one star."""
+    import numpy as np
+    analysis, aperiodic, _, report = mods
+    oid = star["oid"]
+    catalog = report.catalog_summary(cats)
+    try:
+        rec = fit_eclipses(analysis, report, oid)
+        passed = report.check_criteria(rec, catalog)
+        status = periodic_status(passed, catalog)
+    except Exception:
+        traceback.print_exc()
+        rec, status = None, None
+    if status:
+        if len(rec["o_minus_c_min"]) < 3:
+            raise ValueError("tutulma 3 mevsimden azinda olculebiliyor")
+        rec["auto"] = {"status": status, "class": auto_class(rec)}
+        return "stars", rec
+    rec = aperiodic.measure(oid)
+    rec.update(aperiodic.decide(rec, cats, catalog))
+    rec["neighbour_ztf"] = aperiodic.neighbour_scatter(oid)
+    rec["star"] = star
+    try:
+        rec["comparison_stars"] = aperiodic.comparison_stars(star, rec)
+    except requests.RequestException:
+        raise
+    except Exception as exc:
+        print(f"[WARN] karsilastirma yildizi yok: {exc}")
+        rec["comparison_stars"] = {}
+    d = analysis.load(oid)
+    r = (d["b"] == "zr") & (d["f"] == rec["primary_field"]["r"])
+    scatter = float(1.4826 * np.median(np.abs(d["m"][r] - np.median(d["m"][r]))))
+    status = fallback_status(rec["status"], scatter)
+    rec["auto"] = {"status": status}
+    if status != rec["status"]:
+        rec["auto"]["reason"] = (f"sakin yildiz (r sacilimi {scatter:.3f} mag): az gecede gorulen orten cift olabilir, "
+                                 f"aperiyodik kuralin {rec['status']} karari uygulanmadi")
+        rec["status"] = status
+    return "aperiodic", rec
+
+
+def plot(qdir, mods, oid, rec):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    analysis, _, _, _ = mods
+    colours = {"zr": "#eb6834", "zg": "#2a78d6"}
+    d = analysis.load(oid)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    periodic = "fading_nights" not in rec
+    mag = analysis.field_offsets(d, analysis.deep_mask(d))[0] if periodic else d["m"]
+    x = ((d["t"] - rec["T0"]) / rec["P"] + 0.25) % 1 - 0.25 if periodic else d["t"] - 2458000
+    for band, colour in colours.items():
+        s = d["b"] == band
+        ax.scatter(x[s], mag[s], s=5, c=colour, alpha=0.6, linewidths=0, label=f"ZTF {band[1]}")
+        if periodic:
+            v = rec["bands"][band]
+            ph = np.linspace(-0.25, 0.75, 2000)
+            wrapped = analysis.wrap(ph)
+            second = analysis.wrap(ph - (rec["phi_sec"] if rec.get("eccentric") else 0.5))
+            model = (v["base"] + v["a1"] * np.cos(2 * np.pi * wrapped) + v["a2"] * np.cos(4 * np.pi * wrapped)
+                     + v["depth1"] * analysis.trap(wrapped, rec["D_pct"] / 100, rec["flat_frac"])
+                     + v["depth2"] * analysis.trap(second, rec["D_pct"] / 100, rec["flat_frac"]))
+            ax.plot(ph, model, color="#0b0b0b", lw=0.8)
+    ax.invert_yaxis()
+    ax.set_xlabel("phase" if periodic else "BJD_TDB - 2458000")
+    ax.set_ylabel("mag")
+    title = f"P = {rec['P']:.7f} d, {rec['class']}" if periodic else f"{rec['type']}, Q = {rec['r']['Q']:.2f}"
+    ax.set_title(f"{oid}  {title}", loc="left", fontsize=10)
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    path = qdir / "plots" / f"{oid}.png"
+    path.parent.mkdir(exist_ok=True)
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    return path
+
+
+def store_pending(data, oid, reason):
+    data.get("aperiodic", {}).pop(oid, None)
+    data["stars"][oid] = {"oid": oid, "status": "PENDING", "class": None,
+                          "auto": {"status": "PENDING", "reason": reason[:300]}}
+
+
+def process(qdir, mods, state, data, star):
+    """Analyse one star and rebuild the dossier; returns nothing when the star must be retried."""
+    _, _, catalogs, report = mods
+    oid = star["oid"]
+    print(f"=== {oid}", flush=True)
+    try:
+        cats = fetch_catalogs(qdir, catalogs, oid)
+        if cats is None:
+            return
+        section, rec = vet_star(mods, star, cats)
+    except requests.RequestException as exc:
+        print(f"[WARN] ag hatasi, sonraki kosuda tekrar: {exc}")
+        return
+    except Exception as exc:
+        traceback.print_exc()
+        section, rec = None, None
+        store_pending(data, oid, str(exc))
+    if section:
+        data.setdefault(section, {})[oid] = rec
+    write_data(qdir, data)
+    try:
+        report.main()
+    except Exception as exc:  # one odd star must not take the whole dossier down
+        traceback.print_exc()
+        store_pending(data, oid, f"rapor hatasi: {exc}")
+        write_data(qdir, data)
+        try:
+            report.main()
+        except Exception:
+            # still broken without this star, so the fault is not the star's: forget it, fail loudly, retry later
+            data["stars"].pop(oid)
+            write_data(qdir, data)
+            raise
+    data.clear()
+    data.update(read_json(qdir / "BUNDLE2_ANALYSIS.json"))
+    rec = records(data)[oid]
+    print(f"--> {oid}: {rec['status']}", flush=True)
+    if rec["status"] == "REJECT":
+        state["queued_stars"] = [s for s in state["queued_stars"] if s["oid"] != oid]
+        state["checked_rejected_oids"].append(oid)
+        write_state(qdir, state)
+    elif rec["status"] == "READY":
+        rec["auto"]["ready_utc"] = utc_now().strftime("%Y-%m-%d")
+        plot(qdir, mods, oid, rec)
+        write_data(qdir, data)
+
+
+def announce(qdir, mods, state, data, dry_run):
+    queue = {s["oid"]: s for s in state["queued_stars"]}
+    for oid, rec in records(data).items():
+        auto = rec.get("auto")
+        if not auto or rec.get("status") != "READY" or auto.get("notified"):
+            continue
+        text = star_message(state, data, queue[oid], rec)
+        photo = qdir / "plots" / f"{oid}.png"
+        if not photo.exists():
+            photo = plot(qdir, mods, oid, rec)
+        if dry_run:
+            print(f"\n--- DRY RUN fotoğraf: {photo} ---\n{text}\n")
+        elif send_telegram(text, photo):
+            auto["notified"] = True
+            write_data(qdir, data)
+    ready = data.get("ready_count", 0)
+    if ready >= data["target"] and not state.get("bundle_alerted"):
+        number = state.get("active_bundle_number", data.get("bundle"))
+        text = (f"🚀 BUNDLE #{number} TAMAMLANDI ({ready}/{data['target']} READY)! Makale derlemeye hazır.\n\n"
+                f"{bundle_lines(state, data)}")
+        if dry_run:
+            print(f"\n--- DRY RUN ---\n{text}\n")
+        elif send_telegram(text):
+            state["bundle_alerted"] = True
+            write_state(qdir, state)
+
+
+def self_check():
+    """Replays the status and class rules on the stored records; they must give the stored verdicts."""
+    assert periodic_status([True] * 4, dict.fromkeys(NOVELTY, "NO_MATCH_IN_SCOPE")) == "READY"
+    assert periodic_status([True] * 4, {**dict.fromkeys(NOVELTY, "NO_MATCH_IN_SCOPE"), "TNS": "MATCH"}) == "HOLD"
+    assert periodic_status([True, False, True, True], {}) == "HOLD"
+    assert periodic_status([False, False, True, True], {}) is None
+    assert fallback_status("REJECT", 0.031) == "HOLD" and fallback_status("READY", 0.085) == "READY"
+    _, aperiodic, _, report = load_modules(QUEUE_DIR)
+    data = read_json(QUEUE_DIR / "BUNDLE2_ANALYSIS.json")
+    cats = read_json(QUEUE_DIR / "BUNDLE2_CATALOGS.json")
+    n = 0
+    for oid, rec in data["stars"].items():
+        if rec.get("auto") or rec.get("status") not in ("READY", "HOLD"):
+            continue
+        assert periodic_status(report.check_criteria(rec, rec["catalog"]), rec["catalog"]) == rec["status"], oid
+        if rec["status"] == "READY":  # the class of a HOLD star is not used
+            assert auto_class(rec) == rec["class"], (oid, auto_class(rec), rec["class"])
+        n += 1
+    for oid, rec in data.get("aperiodic", {}).items():
+        assert aperiodic.decide(rec, cats[oid], rec["catalog"])["status"] == rec["status"], oid
+        n += 1
+    print(f"auto_bundle_vet self-check OK ({n} stored verdicts reproduced)")
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")  # σ and the rocket on a Windows console
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--max-stars", type=int, default=4, help="each analysis takes minutes; the rest wait for the next run")
+    ap.add_argument("--self-check", action="store_true")
+    args = ap.parse_args()
+    if args.self_check:
+        return self_check()
+
+    qdir = QUEUE_DIR
+    if args.dry_run:
+        qdir = Path(tempfile.mkdtemp(prefix="vet_dry_")) / "oejv_queue"
+        shutil.copytree(QUEUE_DIR, qdir, ignore=shutil.ignore_patterns("tess", "tess_*", "__pycache__", ".git"))
+        print(f"[DRY RUN] gecici kopyada calisiliyor: {qdir}")
+    mods = load_modules(qdir)
+    state = read_json(qdir / "QUEUE_STATUS.json")
+    data = read_json(qdir / "BUNDLE2_ANALYSIS.json")
+    for key, value in (("year_goal", 365), ("submitted_total", 16), ("bundle_alerted", False)):
+        state.setdefault(key, value)
+
+    done = records(data)
+    pending = [s for s in state["queued_stars"] if s["oid"] not in done]
+    # least recently tried first, so a star whose queries keep failing cannot block the ones behind it
+    pending.sort(key=lambda s: s.get("vet_tried_utc", ""))
+    print(f"Analiz bekleyen: {len(pending)} (bu kosuda en cok {args.max_stars})", flush=True)
+    if pending and not positive_control():
+        print("[WARN] VizieR pozitif kontrolu basarisiz (RR Lyr bulunamadi); bu kosuda analiz yok.")
+        pending = []
+    for star in pending[: args.max_stars]:
+        star["vet_tried_utc"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        write_state(qdir, state)
+        process(qdir, mods, state, data, star)
+    announce(qdir, mods, state, data, args.dry_run)
+    print(f"[OZET] READY {data.get('ready_count', 0)} / {data['target']}")
+
+
+if __name__ == "__main__":
+    main()

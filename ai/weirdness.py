@@ -150,7 +150,7 @@ def score_batches(batch_paths: List[Path], output_path: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Score ZTF Shadow & Blindspot candidates for Sunday triage.")
     parser.add_argument("batch", nargs="?", help="Optional single .npz file to score")
-    parser.add_argument("--days", type=int, default=7, help="How many latest batch_*.npz files to merge (default: 7)")
+    parser.add_argument("--days", type=int, default=14, help="How many latest batch_*.npz files to merge (default: 14, two runs a day)")
     args = parser.parse_args()
 
     if args.batch:

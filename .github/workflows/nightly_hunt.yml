@@ -2,22 +2,37 @@ name: Nightly ZTF Shadow & Blindspot Hunter
 
 on:
   schedule:
-    # Her gece 03:17 UTC (06:17 TR) — saat basi kuyruk yogunlugundan kacinmak icin kusuratli dakika
-    - cron: '17 3 * * *'
+    # Günde iki kez: 03:17 ve 15:17 UTC (06:17 ve 18:17 TR); küsuratlı dakika kuyruk yoğunluğundan kaçınır
+    - cron: '17 3,15 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: hunt
+  cancel-in-progress: false
+
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 75  # worker stops itself at ZTF_SCAN_BUDGET_MIN and still saves; vetting takes ~10 min
+    timeout-minutes: 180  # tarama 35 dk, 80 adaylik eleme ve en cok 4 yildiz analizi
+    env:
+      # Bu repo herkese açık; kuyruk, analiz ve aday kimlikleri ayrı özel repoda durur
+      HAS_DATA: ${{ secrets.DATA_REPO_TOKEN != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout private queue data
+        if: env.HAS_DATA == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO || 'CemreMetin/ztf-shadow-hunter-data' }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: journal/oejv_queue
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -38,18 +53,57 @@ jobs:
           python -c "import pipeline.worker"
           python scripts/deep_vet.py --self-check
           python scripts/nightly_vet.py --self-check
+          python scripts/sunday_oejv_sweep.py --self-check
+          if [ "$HAS_DATA" = "true" ]; then
+            python journal/oejv_queue/bundle2_analysis.py --selfcheck
+            python journal/oejv_queue/bundle2_aperiodic.py --selfcheck
+            # hata mesajı yıldız adı içerebilir, o yüzden çıktı açık loga basılmaz
+            python scripts/auto_bundle_vet.py --self-check > /dev/null 2>&1 || { echo "auto_bundle_vet self-check failed; run it locally"; exit 1; }
+          fi
 
       - name: Run Nightly Shadow & Blindspot Scan
         env:
-          ZTF_SCAN_BUDGET_MIN: '40'
+          ZTF_SCAN_BUDGET_MIN: '35'
         run: python -m pipeline.worker
 
-      - name: Deep vet tonight's dippers and send strong ones to Telegram
-        continue-on-error: true
+      # Açık repoda Actions logları herkese görünür: aday adları yalnız özel repodaki loga yazılır
+      - name: Screen new candidates for the bundle queue
+        if: ${{ !cancelled() && env.HAS_DATA == 'true' }}
+        timeout-minutes: 60
+        run: |
+          log=journal/oejv_queue/last_sweep.log
+          python scripts/sunday_oejv_sweep.py --max-check 80 > "$log" 2>&1 || { echo "Sweep failed; see last_sweep.log in the data repo"; exit 1; }
+          grep '^Checked:' "$log"
+
+      - name: Vet queued stars and send READY ones to Telegram
+        if: ${{ !cancelled() && env.HAS_DATA == 'true' }}
+        timeout-minutes: 60
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python scripts/nightly_vet.py
+        run: |
+          log=journal/oejv_queue/last_vet.log
+          python scripts/auto_bundle_vet.py > "$log" 2>&1 || { echo "Vetting failed; see last_vet.log in the data repo"; exit 1; }
+          grep '^\[OZET\]' "$log"
+
+      - name: Warn when the private data repo is not connected
+        if: env.HAS_DATA != 'true'
+        run: echo "::warning::DATA_REPO_TOKEN secret yok; kuyruk elemesi ve analiz atlandi."
+
+      - name: Commit queue data to the private repo
+        if: always() && env.HAS_DATA == 'true'
+        working-directory: journal/oejv_queue
+        run: |
+          [ -d .git ] || exit 0
+          git config user.name "ZTF Shadow Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            # -q: commit ve push çıktısı yeni dosya adlarını (aday kimliklerini) açık loga yazardı
+            git commit -q -m "chore: queue and bundle update"
+            git pull -q --rebase >/dev/null 2>&1
+            git push -q >/dev/null 2>&1
+          fi
 
       - name: Commit nightly batch and byproducts
         if: always()

@@ -4,7 +4,7 @@ Strong = VSX and TNS both answered with no match, no Gaia/ASAS-SN variable match
 The VSX submission itself stays manual: the message carries the plot and the filled draft.
 
 Usage:
-    python scripts/nightly_vet.py [pending_candidates/batch_YYYYMMDD.npz]
+    python scripts/nightly_vet.py [pending_candidates/batch_YYYYMMDD_HH.npz]
     python scripts/nightly_vet.py --self-check
 
 Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (sending is skipped with a warning when either is missing)
@@ -124,5 +124,5 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--self-check"]:
         self_check()
     else:
-        default = Path("pending_candidates") / f"batch_{datetime.now(timezone.utc):%Y%m%d}.npz"
+        default = max(Path("pending_candidates").glob("batch_*.npz"), default=Path("pending_candidates/none.npz"))
         main(Path(sys.argv[1]) if len(sys.argv) > 1 else default)
