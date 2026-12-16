@@ -5,7 +5,7 @@ Pulls recently active ZTF variable stars (YSO, Periodic-Other, CV/Nova) from ALe
   2. BLINDSPOT : light curves the ALeRCE lc_classifier is genuinely confused by (high entropy)
 Supernova pools are parked on purpose: a weekly review can never win the TNS discovery race.
 
-Saves compact .npz vectors to pending_candidates/ and byproduct CSVs to data/.
+Saves compact .npz vectors to journal/oejv_queue/pending_candidates/ (a private repo: they name candidates) and byproduct CSVs to data/.
 """
 
 import json
@@ -31,7 +31,7 @@ BYPRODUCT_CSV = {
     "cataclysmic_variable": Path("data/known_cataclysmic_variables.csv"),
     "agn_flare": Path("data/agn_flares.csv"),
 }
-OUT_DIR = Path("pending_candidates")
+OUT_DIR = Path("journal/oejv_queue/pending_candidates")
 
 LOOKBACK_DAYS = int(os.environ.get("ZTF_LOOKBACK_DAYS", "14"))
 MAX_PER_QUERY = int(os.environ.get("ZTF_MAX_PER_QUERY", "400"))

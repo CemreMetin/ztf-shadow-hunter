@@ -23,7 +23,7 @@ N_PICKS = 12
 
 
 def main() -> None:
-    scored_files = sorted(glob.glob("pending_candidates/scored_*.npz"))
+    scored_files = sorted(glob.glob("journal/oejv_queue/pending_candidates/scored_*.npz"))
     if not scored_files:
         print("No scored_*.npz found. Run `python -m ai.weirdness` first.")
         return

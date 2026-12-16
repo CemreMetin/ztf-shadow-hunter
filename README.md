@@ -40,12 +40,12 @@ flowchart TD
     C -->|Known Eclipsing Binaries| D[data/known_eclipsing_binaries.csv]
     C -->|Dwarf Novae| CV[data/known_cataclysmic_variables.csv]
     C -->|Big AGN Flares| E[data/agn_flares.csv]
-    C -->|Dippers & Blind Spots| F[VSX + TNS + SIMBAD + Gaia PM Check<br/>pending_candidates/batch_YYYYMMDD.npz]
+    C -->|Dippers & Blind Spots| F[VSX + TNS + SIMBAD + Gaia PM Check<br/>batch_YYYYMMDD_HH.npz, private data repo]
     F --> G[Sunday Local Scoring<br/>Isolation Forest + Domain Weirdness]
     G --> H[Keyboard Triage UI<br/>Right: Verify · Down: Reject · Up: Flag · o: Open Web]
 ```
 
-- **Stage 1 — Nightly Cloud Autopilot (`pipeline/worker.py`):** Runs every night at `03:17 UTC` on GitHub Actions, samples recently active YSO / Periodic-Other / CV-Nova objects with ≥ 10 detections, drops bogus data and broken reference corrections, runs the catalog checks, and commits a compact `.npz` batch back to the repo. `data/seen_oids.json` stores `{oid: last_scanned_mjd}`, so every object is re-examined after 30 days.
+- **Stage 1 — Nightly Cloud Autopilot (`pipeline/worker.py`):** Runs every night at `03:17 UTC` on GitHub Actions, samples recently active YSO / Periodic-Other / CV-Nova objects with ≥ 10 detections, drops bogus data and broken reference corrections, runs the catalog checks, and commits a compact `.npz` batch to a private data repo, because the batches name candidates I have not published yet. `data/seen_oids.json` stores `{oid: last_scanned_mjd}`, so every object is re-examined after 30 days.
 - **Stage 2 — Local Weirdness Scorer (`ai/weirdness.py`):** On Sunday, merges the week's `.npz` batches and ranks candidates with ≥ 10 detections using **65% domain score** (`1 - exp(-x)` of dip depth, entropy excess, hybrid and no-match bonuses, on a fixed scale) and **35% Isolation Forest** on light-curve shape features only (no timespan or real/bogus, so short data isn't rewarded).
 - **Stage 3 — Sunday Keyboard Review (`triage.py`):** Dark-mode matplotlib UI showing the `g` and `r` **apparent magnitude** light curve (`magpsf_corr`; triangles `v` = fainter than the reference image), the `g - r` color evolution, and the dip / entropy breakdown. Press `o` to instantly open **ALeRCE**, **Legacy Survey**, **TNS**, **AAVSO VSX**, and **ASAS-SN** in your browser for the current target.
 

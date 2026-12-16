@@ -7,6 +7,7 @@ Fail-safe by design: network errors never crash the nightly pipeline.
 
 import math
 import re
+import time
 from typing import Dict, List, Optional
 
 import requests
@@ -92,7 +93,10 @@ def vizier_rows(source: str, ra: float, dec: float, radius_arcsec: float, cols: 
             if resp.text.lstrip().startswith("<"):
                 raise ValueError("HTML error page instead of asu-tsv")
             if "-----" not in resp.text:
-                return []  # valid asu-tsv with only #comments: no source in the cone
+                # an empty cone still lists the table's columns; an error (missing table, overload) does not, despite HTTP 200
+                if "#Column" in resp.text:
+                    return []
+                raise ValueError((re.search(r"Error=.*", resp.text) or ["no table in the answer"])[0].strip()[:200])
             # asu-tsv returns comments, header, units, dashes, then data rows
             rows = resp.text.split("-----", 1)[1].splitlines()[1:]
             return [[p.strip() for p in r.split("\t")] for r in rows if r.strip() and not r.startswith("#")]
@@ -113,13 +117,20 @@ def _query_vsx(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional[st
 def _query_tns(ra: float, dec: float) -> Optional[str]:
     # ALeRCE's key-free TNS proxy ignores `radius` and matches within ~3", which is enough
     # for ZTF's sub-arcsec astrometry; switch to the official TNS bot API if wider cones are needed.
-    resp = requests.post(TNS_SEARCH_URL, json={"ra": ra, "dec": dec, "radius": 15}, timeout=15)
-    resp.raise_for_status()
-    obj = resp.json().get("object_data")
-    if not obj:
-        return None
-    otype = (obj.get("object_type") or {}).get("name") or "AT"
-    return f"TNS:{obj.get('name_prefix', '')} {obj.get('objname', '?')} ({otype})"
+    # It answers HTTP 200 even when TNS timed out or rate-limited it, so only an explicit empty result means "no match".
+    for wait in (10, 30, None):
+        resp = requests.post(TNS_SEARCH_URL, json={"ra": ra, "dec": dec, "radius": 15}, timeout=15)
+        resp.raise_for_status()
+        body = resp.json()
+        obj = body.get("object_data")
+        if obj:
+            otype = (obj.get("object_type") or {}).get("name") or "AT"
+            return f"TNS:{obj.get('name_prefix', '')} {obj.get('objname', '?')} ({otype})"
+        if body.get("id_code") == 200 and body.get("data") == []:
+            return None
+        if wait:
+            time.sleep(wait)
+    raise RuntimeError(f"TNS query failed: {str(body)[:200]}")
 
 
 def query_gaia_pm(ra: float, dec: float, radius_arcsec: float = 6.0) -> float:
@@ -203,6 +214,38 @@ def self_check() -> None:
     assert known_byproduct_kind("VSX:NL:+E (ZTF17aaaciwj)") is None
     assert known_byproduct_kind("VSX:ELL (X)") is None
     assert known_byproduct_kind("NO_VSX_TNS_MATCH | SIMBAD:QSO (US 3297) refs=12") == "agn_flare"
+
+    # HTTP 200 with an error inside must raise, never read as "no match"
+    def answer(text: str):
+        resp = requests.Response()
+        resp.status_code, resp._content = 200, text.encode()
+        return lambda *_a, **_k: resp
+
+    def fails(query) -> bool:
+        try:
+            query()
+        except RuntimeError:
+            return True
+        return False
+
+    real = requests.get, requests.post, time.sleep
+    time.sleep = lambda _s: None
+    try:
+        requests.post = answer('{"data": [], "id_code": 200, "id_message": "OK"}')
+        assert _query_tns(1.0, 2.0) is None
+        requests.post = answer('{"object_data": {"objname": "2011fe", "name_prefix": "SN"}}')
+        assert _query_tns(1.0, 2.0) == "TNS:SN 2011fe (AT)"
+        for bad in ('{"data": "Too Many Requests", "id_code": 429}', '{"error": "Read timed out."}', "{}",
+                    '{"data": [], "id_code": 500}'):
+            requests.post = answer(bad)
+            assert fails(lambda: _query_tns(1.0, 2.0)), bad
+        requests.get = answer("#INFO\tMaxTuples=50\n#Table\tVizieR_0:\n#Column\t_r\t(F4.2)\n")
+        assert vizier_rows("B/vsx/vsx", 1.0, 2.0, 5.0, "_r") == []
+        for bad in ("#INFO\tError=Table or Catalog not found: X\n", ""):
+            requests.get = answer(bad)
+            assert fails(lambda: vizier_rows("X", 1.0, 2.0, 5.0, "_r")), bad
+    finally:
+        requests.get, requests.post, time.sleep = real
     print("catalog self-check OK")
 
 

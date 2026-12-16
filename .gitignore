@@ -9,5 +9,5 @@ venv/
 Thumbs.db
 ztf_pazar_otomasyonu_mimarisi.md
 journal/
-pending_candidates/scored_*.npz
+pending_candidates/
 GEMINI.md

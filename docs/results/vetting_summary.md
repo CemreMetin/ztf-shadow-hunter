@@ -12,9 +12,9 @@ The v2 nightly worker ran on 10 nights between 2026-11-29 and 2026-12-09 (no bat
 
 - 7,431 different ZTF objects scanned (`data/seen_oids.json`).
 - 227 known objects routed to the byproduct files instead of the candidate list: 133 eclipsing binaries (`data/known_eclipsing_binaries.csv`), 85 cataclysmic variables (`data/known_cataclysmic_variables.csv`) and 9 AGN (`data/agn_flares.csv`), one row per object.
-- 208 candidate rows across the 10 `pending_candidates/batch_*.npz` files, no OID repeated.
+- 208 candidate rows across the 10 `batch_*.npz` files, no OID repeated. (Since 2026-12-16 these files are kept in a private data repo.)
 
-The next steps are not in the repo (the Sunday scoring output, `pending_candidates/scored_*.npz`, is gitignored), so these are my local numbers:
+The next steps are not in the repo (the Sunday scoring output, `scored_*.npz`, is gitignored), so these are my local numbers:
 
 - 138 of the 208 rows went through Sunday scoring: the 4 rows of `batch_20261129.npz` on 2026-11-29, and the 134 rows of `batch_20261201.npz` to `batch_20261208.npz` on 2026-12-09. The other 70 (`batch_20261130.npz`: 36, `batch_20261209.npz`: 34) were never scored.
 - 79 of those 134 came back `NO_VSX_TNS_MATCH`. That only means VSX and TNS had nothing nearby. 29 of the 79 do have a SIMBAD entry, including five SIMBAD eclipsing binaries and three supernovae that my TNS query missed.

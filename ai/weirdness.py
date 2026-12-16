@@ -19,7 +19,7 @@ from sklearn.preprocessing import RobustScaler
 from pipeline.catalog import NOVEL_LABEL
 from pipeline.features import FEATURE_NAMES
 
-PENDING_DIR = Path("pending_candidates")
+PENDING_DIR = Path("journal/oejv_queue/pending_candidates")
 MIN_NDET = 10
 # Below this many v2 candidates an outlier model has nothing to learn from: rank by domain score only
 MIN_IF_SAMPLES = 100
@@ -160,7 +160,7 @@ def main() -> None:
         paths = found[-args.days :]
 
     if not paths:
-        print("pending_candidates/ icinde batch_*.npz dosyasi bulunamadi. Once `git pull` veya worker calistir.")
+        print(f"{PENDING_DIR} icinde batch_*.npz dosyasi bulunamadi. Once `git -C journal/oejv_queue pull` veya worker calistir.")
         return
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d")

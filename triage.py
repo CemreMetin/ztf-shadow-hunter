@@ -335,7 +335,7 @@ class ZTFWeirdTriage:
 
 
 def find_latest_npz():
-    for pattern in ("pending_candidates/scored_*.npz", "pending_candidates/batch_*.npz"):
+    for pattern in ("journal/oejv_queue/pending_candidates/scored_*.npz", "journal/oejv_queue/pending_candidates/batch_*.npz"):
         files = sorted(glob.glob(pattern))
         if files:
             return files[-1]
@@ -345,8 +345,8 @@ def find_latest_npz():
 if __name__ == "__main__":
     target_npz = sys.argv[1] if len(sys.argv) >= 2 else find_latest_npz()
     if not target_npz or not os.path.exists(target_npz):
-        print("Kullanim: python triage.py [pending_candidates/scored_sunday_xxx.npz]")
-        print("pending_candidates/ icinde henuz paket bulunamadi.")
+        print("Kullanim: python triage.py [journal/oejv_queue/pending_candidates/scored_sunday_xxx.npz]")
+        print("journal/oejv_queue/pending_candidates/ icinde henuz paket bulunamadi.")
         sys.exit(1)
     ZTFWeirdTriage(target_npz)
     plt.show()

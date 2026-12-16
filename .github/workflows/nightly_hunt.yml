@@ -61,7 +61,9 @@ jobs:
             python scripts/auto_bundle_vet.py --self-check > /dev/null 2>&1 || { echo "auto_bundle_vet self-check failed; run it locally"; exit 1; }
           fi
 
+      # Batch dosyaları aday kimliği taşır ve yalnız özel repoya yazılır; o repo yoksa tarama boşa gider
       - name: Run Nightly Shadow & Blindspot Scan
+        if: env.HAS_DATA == 'true'
         env:
           ZTF_SCAN_BUDGET_MIN: '35'
         run: python -m pipeline.worker
@@ -88,9 +90,10 @@ jobs:
 
       - name: Warn when the private data repo is not connected
         if: env.HAS_DATA != 'true'
-        run: echo "::warning::DATA_REPO_TOKEN secret yok; kuyruk elemesi ve analiz atlandi."
+        run: echo "::warning::DATA_REPO_TOKEN secret yok; tarama, eleme ve analiz atlandi."
 
-      - name: Commit queue data to the private repo
+      - name: Commit batch and queue data to the private repo
+        id: private
         if: always() && env.HAS_DATA == 'true'
         working-directory: journal/oejv_queue
         run: |
@@ -98,21 +101,35 @@ jobs:
           git config user.name "ZTF Shadow Bot"
           git config user.email "bot@users.noreply.github.com"
           git add -A
-          if ! git diff --cached --quiet; then
-            # -q: commit ve push çıktısı yeni dosya adlarını (aday kimliklerini) açık loga yazardı
-            git commit -q -m "chore: queue and bundle update"
-            git pull -q --rebase >/dev/null 2>&1
-            git push -q >/dev/null 2>&1
+          git diff --cached --quiet && exit 0
+          git commit -q -m "chore: queue and bundle update"
+          err="$RUNNER_TEMP/private_push.log"
+          for try in 1 2 3; do
+            if { git pull -q --rebase && git push -q; } > "$err" 2>&1; then exit 0; fi
+            echo "::warning::Private push attempt $try failed"
+            # bu log herkese açık: hata görünsün ama dosya adlarındaki aday kimlikleri maskelensin
+            sed -E 's/ZTF[0-9]{2}[a-z]{7}/ZTF***/g' "$err"
+            git rebase --abort 2>/dev/null || true
+            sleep $((try * 10))
+          done
+          # çakışma tekrar denemeyle çözülmez: gecenin işi ayrı dalda saklanır, iş yine kırmızı biter
+          if git push -q origin "HEAD:refs/heads/rescue-$GITHUB_RUN_ID" > "$err" 2>&1; then
+            echo "::error::Private push failed; tonight's data is on branch rescue-$GITHUB_RUN_ID of the data repo"
+          else
+            echo "::error::Private push failed and the rescue branch could not be written"
+            sed -E 's/ZTF[0-9]{2}[a-z]{7}/ZTF***/g' "$err"
           fi
+          exit 1
 
-      - name: Commit nightly batch and byproducts
-        if: always()
+      # seen_oids ancak adaylar özel repoda güvendeyse yazılır; yoksa o yıldızlar 30 gün taranmadan kaybolur
+      - name: Commit seen list and byproducts
+        if: always() && steps.private.outcome == 'success'
         run: |
           git config --global user.name "ZTF Shadow Bot"
           git config --global user.email "bot@users.noreply.github.com"
-          git add data/ pending_candidates/
+          git add data/
           if ! git diff --cached --quiet; then
-            git commit -m "chore: nightly ZTF shadow & blindspot batch [skip ci]"
+            git commit -m "chore: nightly ZTF seen list and byproducts [skip ci]"
             git pull --rebase
             git push
           fi

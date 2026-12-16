@@ -1,6 +1,6 @@
-"""Reusable Sunday OEJV 15-Star Queue Sweeper.
+"""Reusable Sunday OEJV 16-Star Queue Sweeper.
 
-Scans pending_candidates/batch_*.npz for unvetted candidates not yet in
+Scans journal/oejv_queue/pending_candidates/batch_*.npz for unvetted candidates not yet in
 journal/oejv_queue/QUEUE_STATUS.json, filters via Gaia DR3 (G <= 19.2,
 RUWE < 1.25, IPD = 0, |C*| < 3 sigma, isolated), 8 variable catalogs
 (VSX, Chen+2020, GaiaVar, GaiaEB, ATLAS, ASAS-SN, SIMBAD, TNS within 10"),
@@ -50,6 +50,18 @@ VIZIER_CATS = [
     ("ATLAS", "J/AJ/156/241/table4"),
     ("ASAS-SN", "II/366/catv2021"),
 ]
+
+DEFER_DAYS = 60  # about one ZTF data release
+
+
+def deferred_oids(state, today):
+    """Stars whose fading the data release did not show yet; they are screened again after DEFER_DAYS."""
+    return {oid for oid, day in state.get("deferred_dr_oids", {}).items()
+            if (today - datetime.date.fromisoformat(day)).days < DEFER_DAYS}
+
+
+def defer(state, oid, today):
+    state.setdefault("deferred_dr_oids", {})[oid] = today.isoformat()
 
 
 def c_star_sigma(gmag, bprp, c_raw):
@@ -147,6 +159,9 @@ def fetch_snad_dr(ra, dec):
 def self_check():
     assert c_star_sigma(18.0, 1.0, 1.2)[2] is False and c_star_sigma(18.0, 1.0, 2.0)[2] is True
     assert c_star_sigma(None, 1.0, 1.2) == (None, None, False)
+    state, day = {}, datetime.date(2026, 12, 16)
+    defer(state, "X", day)
+    assert deferred_oids(state, day) == {"X"} and not deferred_oids(state, day + datetime.timedelta(days=DEFER_DAYS))
     real_get, real_sleep = requests.get, time.sleep
     codes, waits = [], []
 
@@ -186,13 +201,15 @@ def main():
     state.setdefault("year_goal", 365)
     state.setdefault("submitted_total", 16)  # V1-V16
     state.setdefault("bundle_alerted", False)
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     skip = (
         set(state.get("already_submitted_or_packaged", []))
         | set(state.get("checked_rejected_oids", []))
         | {s["oid"] for s in state.get("queued_stars", [])}
+        | deferred_oids(state, today)
     )
 
-    files = sorted(glob.glob(str(ROOT / "pending_candidates" / "batch_*.npz")), reverse=True)
+    files = sorted(glob.glob(str(QUEUE_DIR / "pending_candidates" / "batch_*.npz")), reverse=True)
     cands = []
     seen_local = set(skip)
     for f in files:
@@ -264,7 +281,7 @@ def main():
         gmags = np.array([r[1] for r in rows if r[3] == "zg"])
         if len(rmags) < 150:
             print(f"few_r({len(rmags)})", flush=True)
-            state["checked_rejected_oids"].append(oid)
+            defer(state, oid, today)
             continue
         r_amp = float(rmags.max() - rmags.min())
         r_med = float(np.median(rmags))
@@ -272,7 +289,7 @@ def main():
         deep_pts = int(np.sum(rmags > r_med + max(0.35, 5.0 * r_mad)))
         if r_amp < 0.55 or deep_pts < 5:
             print(f"low_var(amp={r_amp:.2f}, deep={deep_pts})", flush=True)
-            state["checked_rejected_oids"].append(oid)
+            defer(state, oid, today)
             continue
 
         sc = SkyCoord(g["ra"] * u.deg, g["dec"] * u.deg)
@@ -319,7 +336,7 @@ def main():
     state["last_sweep_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     QUEUE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
     qlen = len(state["queued_stars"])
-    target = state.get("target_per_paper", 15)
+    target = state.get("target_per_paper", 16)
     print(f"\n=== SUNDAY SWEEP SUMMARY ===", flush=True)
     print(f"Checked: {checked} | New clean stars: {len(new_hits)} | Queue progress: {qlen} / {target}", flush=True)
     if qlen >= target:

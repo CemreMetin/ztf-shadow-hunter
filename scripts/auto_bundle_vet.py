@@ -14,7 +14,7 @@ What this script adds, and what makes these verdicts automatic rather than blind
   class    : no confirmed secondary -> E; r-band a2 >= 0.02 mag at >= 5 sigma -> EB; else EA.
 There is no TESS test here, so a P / 2P ambiguity stays HOLD.
 A failed catalog query records nothing (the star is retried next run); a star that cannot be analysed
-is recorded as PENDING with the reason. Neither is ever a reject.
+is recorded as PENDING with the reason and retried on later runs. Neither is ever a reject.
 
 Usage:
     python scripts/auto_bundle_vet.py [--dry-run] [--max-stars 4]
@@ -53,7 +53,8 @@ def write_state(qdir, state):
 
 
 def write_data(qdir, data):
-    (qdir / "BUNDLE2_ANALYSIS.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+    from bundle2_common import dump_json  # lives next to the data; load_modules() has put it on the path
+    dump_json(qdir / "BUNDLE2_ANALYSIS.json", data)
 
 
 def utc_now():
@@ -231,13 +232,9 @@ def vet_star(mods, star, cats):
     analysis, aperiodic, _, report = mods
     oid = star["oid"]
     catalog = report.catalog_summary(cats)
-    try:
-        rec = fit_eclipses(analysis, report, oid)
-        passed = report.check_criteria(rec, catalog)
-        status = periodic_status(passed, catalog)
-    except Exception:
-        traceback.print_exc()
-        rec, status = None, None
+    # a crash here must reach process() and leave the star PENDING: the aperiodic rule would misjudge an eclipser
+    rec = fit_eclipses(analysis, report, oid)
+    status = periodic_status(report.check_criteria(rec, catalog), catalog)
     if status:
         if len(rec["o_minus_c_min"]) < 3:
             raise ValueError("tutulma 3 mevsimden azinda olculebiliyor")
@@ -302,6 +299,12 @@ def plot(qdir, mods, oid, rec):
     return path
 
 
+def awaiting(state, data):
+    """Queued stars without a verdict, least recently tried first so a failing star cannot block the ones behind it."""
+    done = {oid for oid, rec in records(data).items() if rec.get("status") != "PENDING"}
+    return sorted((s for s in state["queued_stars"] if s["oid"] not in done), key=lambda s: s.get("vet_tried_utc", ""))
+
+
 def store_pending(data, oid, reason):
     data.get("aperiodic", {}).pop(oid, None)
     data["stars"][oid] = {"oid": oid, "status": "PENDING", "class": None,
@@ -326,6 +329,7 @@ def process(qdir, mods, state, data, star):
         section, rec = None, None
         store_pending(data, oid, str(exc))
     if section:
+        data["stars"].pop(oid, None)  # a PENDING entry of an earlier run
         data.setdefault(section, {})[oid] = rec
     write_data(qdir, data)
     try:
@@ -388,7 +392,16 @@ def self_check():
     assert periodic_status([False, False, True, True], {}) is None
     assert fallback_status("REJECT", 0.031) == "HOLD" and fallback_status("READY", 0.085) == "READY"
     assert progress_bar(9, 16) == "[█████░░░░░]" and progress_bar(17, 16) == "[" + "█" * 10 + "]"
+    queue = {"queued_stars": [{"oid": "A", "vet_tried_utc": "2"}, {"oid": "B"}, {"oid": "C"}]}
+    assert [s["oid"] for s in awaiting(queue, {"stars": {"A": {"status": "PENDING"}, "C": {"status": "HOLD"}}})] == ["B", "A"]
     _, aperiodic, _, report = load_modules(QUEUE_DIR)
+    crash = type("Crash", (), {"PERIOD_FACTOR": {}, "analyse": staticmethod(lambda _oid: 1 / 0)})
+    summary = type("Summary", (), {"catalog_summary": staticmethod(lambda _cats: {})})
+    try:
+        vet_star((crash, None, None, summary), {"oid": "X"}, {})
+        raise AssertionError("a crashed eclipse fit must not fall through to the aperiodic rule")
+    except ZeroDivisionError:
+        pass
     data = read_json(QUEUE_DIR / "BUNDLE2_ANALYSIS.json")
     cats = read_json(QUEUE_DIR / "BUNDLE2_CATALOGS.json")
     n = 0
@@ -426,10 +439,7 @@ def main():
     for key, value in (("year_goal", 365), ("submitted_total", 16), ("bundle_alerted", False)):
         state.setdefault(key, value)
 
-    done = records(data)
-    pending = [s for s in state["queued_stars"] if s["oid"] not in done]
-    # least recently tried first, so a star whose queries keep failing cannot block the ones behind it
-    pending.sort(key=lambda s: s.get("vet_tried_utc", ""))
+    pending = awaiting(state, data)
     print(f"Analiz bekleyen: {len(pending)} (bu kosuda en cok {args.max_stars})", flush=True)
     if pending and not positive_control():
         print("[WARN] VizieR pozitif kontrolu basarisiz (RR Lyr bulunamadi); bu kosuda analiz yok.")

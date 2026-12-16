@@ -4,7 +4,7 @@ Strong = VSX and TNS both answered with no match, no Gaia/ASAS-SN variable match
 The VSX submission itself stays manual: the message carries the plot and the filled draft.
 
 Usage:
-    python scripts/nightly_vet.py [pending_candidates/batch_YYYYMMDD_HH.npz]
+    python scripts/nightly_vet.py [journal/oejv_queue/pending_candidates/batch_YYYYMMDD_HH.npz]
     python scripts/nightly_vet.py --self-check
 
 Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (sending is skipped with a warning when either is missing)
@@ -23,6 +23,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import deep_vet  # noqa: E402
 
+PENDING_DIR = Path("journal/oejv_queue/pending_candidates")
 REPORTED_FILE = Path("data/reported_oids.json")
 DIPPER_TRACKS = ("SHADOW", "HYBRID")
 NOVELTY_CATALOGS = ("VSX", "TNS")
@@ -124,5 +125,5 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--self-check"]:
         self_check()
     else:
-        default = max(Path("pending_candidates").glob("batch_*.npz"), default=Path("pending_candidates/none.npz"))
+        default = max(PENDING_DIR.glob("batch_*.npz"), default=PENDING_DIR / "none.npz")
         main(Path(sys.argv[1]) if len(sys.argv) > 1 else default)
