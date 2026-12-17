@@ -28,7 +28,7 @@ from astropy.time import Time  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pipeline.catalog import _query_simbad, _query_tns, _query_vsx, vizier_rows  # noqa: E402
 
-SNAD_URL = "https://db.ztf.snad.space/api/v3/data/latest/circle/full/json"
+SNAD_URL = "https://db.ztf.snad.space/api/v3/data/dr24/circle/full/json"
 PALOMAR = EarthLocation.from_geodetic(lon=-116.8597 * u.deg, lat=33.3563 * u.deg, height=1712 * u.m)
 BANDS = {"zg": ("g", "#2a9d8f"), "zr": ("r", "#c0392b")}
 ALERT_FID = {1: "zg", 2: "zr"}

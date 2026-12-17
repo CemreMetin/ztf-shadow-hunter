@@ -42,6 +42,11 @@ QUEUE_DIR = ROOT / "journal" / "oejv_queue"
 NOVELTY = ("VSX", "SIMBAD", "TNS", "Gaia_vclass", "Gaia_veb", "vanRoestel2026", "RebassaMansergas2025")
 REQUIRED = ("Gaia_cone20", "Gaia_qso", "AllWISE", *NOVELTY)
 QUIET_MAG = 0.06
+DR4_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
+RR_LYR_DR3 = 2125982599343482624  # positive control: Gaia DR4 must list RR Lyr as variable
+SAME_PERIOD = 0.01  # |P_ZTF - P_DR4| / P_ZTF up to this is the period DR4 already has
+HEADLINE = {"NEW": "✨ Yeni yıldız bulundu!", "NO_EB_SOLUTION": "🔧 DR4'te EB çözümü yok!",
+            "DR4_CORRECTION": "🔧 DR4 Düzeltmesi bulundu!"}
 
 
 def read_json(path):
@@ -119,6 +124,27 @@ def year_progress(state, data):
     return f"{state.get('submitted_total', 16) + data.get('ready_count', 0)} / {state.get('year_goal', 365)}"
 
 
+def dr4_verdict(rec, dr4, excluded):
+    """Telegram gate on Gaia DR4. excluded(P) applies criterion 1 at another period; DR4_KNOWN is never announced."""
+    if not dr4["variable"]:
+        return "NEW"
+    if "fading_nights" in rec:  # no period to correct
+        return "DR4_KNOWN"
+    if not dr4["P"]:
+        return "NO_EB_SOLUTION"
+    if all(abs(rec["P"] - p) / rec["P"] > SAME_PERIOD and excluded(p) for p in dr4["P"]):
+        return "DR4_CORRECTION"
+    return "DR4_KNOWN"
+
+
+def dr4_line(dr4):
+    if dr4["verdict"] == "NEW":
+        return "• Ön onay: Gaia DR4 değişken listesinde yok"
+    if dr4["verdict"] == "NO_EB_SOLUTION":
+        return "• Ön onay: Gaia DR4 değişken diyor, örten çift çözümü yok"
+    return "• Ön onay: Gaia DR4 P = " + ", ".join(f"{tr_num(p, 4)} gün" for p in dr4["P"]) + "; ZTF bu periyodu dışlıyor"
+
+
 def star_message(state, data, star, rec):
     """Photo caption, Telegram HTML."""
     oid, ra, dec = star["oid"], star["ra"], star["dec"]
@@ -135,11 +161,12 @@ def star_message(state, data, star, rec):
             trust = f"Ana tutulma net ({tr_num(zr['depth1'] / zr['depth1_err'], 1)}σ)"
     alerce = f"https://alerce.online/object/{oid}"
     vsx = f"https://vsx.aavso.org/index.php?view=results.get&coords={ra:.5f}+{dec:+.5f}&format=d&size=10"
+    dr4 = rec["auto"]["dr4"]
     return "\n".join([
-        "✨ Yeni yıldız bulundu!", f"{oid} · {star['const']}", "",
+        HEADLINE[dr4["verdict"]], f"{oid} · {star['const']}", "",
         f"• Tür: {class_tr(rec)}",
         f"• Dönem: {period_tr(rec)} · Parlaklık: {tr_num(bright, 2)} – {tr_num(faint, 2)} kadir",
-        f"• Güvenirlik: {trust}", "",
+        f"• Güvenirlik: {trust}", dr4_line(dr4), "",
         f"📦 {package_number(state, data)}. Makale Paketi: {package_progress(data)}",
         f"🎯 2027 Hedefi: {year_progress(state, data)}", "",
         f'<a href="{html.escape(alerce)}">ALeRCE</a> · <a href="{html.escape(vsx)}">VSX</a>'])
@@ -197,6 +224,47 @@ def positive_control():
         return bool(vizier_rows("B/vsx/vsx", *RR_LYR, 10.0, "_r", max_rows=1))
     except RuntimeError:
         return False
+
+
+def dr4_tap(adql):
+    """Rows of a Gaia archive query; raises on any failure, so an error never reads as "not in DR4"."""
+    resp = requests.post(DR4_TAP, data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
+                         timeout=120)
+    resp.raise_for_status()
+    js = resp.json()
+    cols = [c["name"] for c in js["metadata"]]
+    return [dict(zip(cols, row)) for row in js["data"]]
+
+
+def dr4_lookup(dr3_source_id):
+    """Variability of the DR4 counterpart of a DR3 source: {"dr4_ids", "variable", "P" (eclipsing-binary periods)}."""
+    # a single query joining all three tables times out on the archive (HTTP 408, 2026-12-18), hence two
+    ids = [r["source_id"] for r in dr4_tap("SELECT source_id FROM gaiadr4.dr3_neighbourhood "
+                                           f"WHERE dr3_source_id = {int(dr3_source_id)} AND probable_match = 'true'")]
+    if not ids:
+        raise ValueError("DR4 karsiligi yok")  # every DR3 source has one: an empty answer is a failure
+    rows = dr4_tap("SELECT s.source_id, e.frequency FROM gaiadr4.vari_summary AS s LEFT JOIN gaiadr4.vari_eclipsing_binary "
+                   f"AS e ON e.source_id = s.source_id WHERE s.source_id IN ({', '.join(map(str, ids))})")
+    return {"dr4_ids": ids, "variable": bool(rows), "P": [1 / r["frequency"] for r in rows if r["frequency"]]}
+
+
+def dr4_alive():
+    """A dead or changed archive must not read as "not variable": DR4 has to know RR Lyr."""
+    try:
+        return dr4_lookup(RR_LYR_DR3)["variable"]
+    except (requests.RequestException, ValueError, KeyError):
+        return False
+
+
+def period_excluded(mods, oid, rec, P):
+    """Criterion 1 at another period: at least 25 % of the eclipse-core points are bright there."""
+    analysis = mods[0]
+    d = analysis.load(oid)
+    m = analysis.field_offsets(d, analysis.deep_mask(d))[0]
+    depth = {b: v["depth1"] for b, v in rec["bands"].items()}
+    rows = analysis.alias_table(d, m, analysis.normalised(d, m), P, rec["D_pct"] / 100, depth)
+    row = next((r for r in rows if r["name"] == "P"), None)  # None: P outside the searched 0.08-60 d range
+    return row is not None and row["bright_in_core"] >= 0.25 * row["core_points"]
 
 
 def fetch_catalogs(qdir, catalogs, oid):
@@ -361,9 +429,28 @@ def process(qdir, mods, state, data, star):
 
 def announce(qdir, mods, state, data, dry_run):
     queue = {s["oid"]: s for s in state["queued_stars"]}
+    alive = None
     for oid, rec in records(data).items():
         auto = rec.get("auto")
         if not auto or rec.get("status") != "READY" or auto.get("notified"):
+            continue
+        if alive is None:
+            alive = dr4_alive()
+            if not alive:
+                print("[WARN] Gaia DR4 pozitif kontrolu basarisiz (RR Lyr degisken degil); bu kosuda yildiz bildirimi yok.")
+        if not alive:
+            continue
+        try:
+            dr4 = dr4_lookup(queue[oid]["gaia_source_id"])
+            dr4["verdict"] = dr4_verdict(rec, dr4, lambda p: period_excluded(mods, oid, rec, p))
+        except Exception as exc:  # not marked notified: the star is tried again next run
+            print(f"[WARN] DR4 on onayi yapilamadi, sonraki kosuda tekrar: {exc}")
+            continue
+        auto["dr4"] = dr4
+        print(f"DR4 {oid}: {dr4['verdict']}", flush=True)
+        if dr4["verdict"] == "DR4_KNOWN":
+            auto["notified"] = True  # silent: DR4 already has this star with this period
+            write_data(qdir, data)
             continue
         text = star_message(state, data, queue[oid], rec)
         photo = qdir / "plots" / f"{oid}.png"
@@ -394,7 +481,15 @@ def self_check():
     assert progress_bar(9, 16) == "[█████░░░░░]" and progress_bar(17, 16) == "[" + "█" * 10 + "]"
     queue = {"queued_stars": [{"oid": "A", "vet_tried_utc": "2"}, {"oid": "B"}, {"oid": "C"}]}
     assert [s["oid"] for s in awaiting(queue, {"stars": {"A": {"status": "PENDING"}, "C": {"status": "HOLD"}}})] == ["B", "A"]
-    _, aperiodic, _, report = load_modules(QUEUE_DIR)
+    ecl, fade, yes, no = {"P": 2.0}, {"fading_nights": {}}, (lambda _p: True), (lambda _p: False)
+    quiet, var = {"variable": False, "P": []}, {"variable": True, "P": []}
+    assert dr4_verdict(ecl, quiet, no) == "NEW" and dr4_verdict(fade, quiet, no) == "NEW"
+    assert dr4_verdict(ecl, var, no) == "NO_EB_SOLUTION" and dr4_verdict(fade, {"variable": True, "P": [4.0]}, yes) == "DR4_KNOWN"
+    assert dr4_verdict(ecl, {"variable": True, "P": [2.019]}, yes) == "DR4_KNOWN"  # same period within 1 %
+    assert dr4_verdict(ecl, {"variable": True, "P": [4.0]}, yes) == "DR4_CORRECTION"
+    assert dr4_verdict(ecl, {"variable": True, "P": [4.0]}, no) == "DR4_KNOWN"  # P/2P not settled by ZTF
+    mods = load_modules(QUEUE_DIR)
+    _, aperiodic, _, report = mods
     crash = type("Crash", (), {"PERIOD_FACTOR": {}, "analyse": staticmethod(lambda _oid: 1 / 0)})
     summary = type("Summary", (), {"catalog_summary": staticmethod(lambda _cats: {})})
     try:
@@ -413,7 +508,14 @@ def self_check():
             assert auto_class(rec) == rec["class"], (oid, auto_class(rec), rec["class"])
         n += 1
     for oid, rec in data.get("aperiodic", {}).items():
+        if rec.get("auto"):  # its status may be the quiet-star fallback, whose scatter is not stored
+            continue
         assert aperiodic.decide(rec, cats[oid], rec["catalog"])["status"] == rec["status"], oid
+        n += 1
+    # the DR4 period test must reproduce the stored alias rows (2P is the alias most often in question)
+    for oid, rec in list((o, r) for o, r in data["stars"].items() if r.get("status") == "READY" and r.get("aliases"))[:2]:
+        row = next(a for a in rec["aliases"] if a["name"] == "2P")
+        assert period_excluded(mods, oid, rec, row["P"]) == (row["bright_in_core"] >= 0.25 * row["core_points"]), oid
         n += 1
     print(f"auto_bundle_vet self-check OK ({n} stored verdicts reproduced)")
 

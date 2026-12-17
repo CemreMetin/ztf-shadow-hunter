@@ -2,9 +2,9 @@
 
 Scans journal/oejv_queue/pending_candidates/batch_*.npz for unvetted candidates not yet in
 journal/oejv_queue/QUEUE_STATUS.json, filters via Gaia DR3 (G <= 19.2,
-RUWE < 1.25, IPD = 0, |C*| < 3 sigma, isolated), 8 variable catalogs
-(VSX, Chen+2020, GaiaVar, GaiaEB, ATLAS, ASAS-SN, SIMBAD, TNS within 10"),
-and SNAD ZTF DR23 (catflags=0, n_r >= 150, amp >= 0.55 mag).
+RUWE < 1.25, IPD = 0, |C*| < 3 sigma, isolated), 9 variable catalogs
+(VSX, Chen+2020, GaiaVar, GaiaEB, ATLAS, ASAS-SN, TESS T10K, SIMBAD, TNS within 10"),
+and SNAD ZTF DR24 (catflags=0, n_r >= 150, amp >= 0.55 mag).
 
 Usage:
     python scripts/sunday_oejv_sweep.py [--max-check 60]
@@ -49,6 +49,7 @@ VIZIER_CATS = [
     ("GaiaEB", "I/358/veb"),
     ("ATLAS", "J/AJ/156/241/table4"),
     ("ASAS-SN", "II/366/catv2021"),
+    ("TESS_T10K", "J/ApJS/279/50/table2"),
 ]
 
 DEFER_DAYS = 60  # about one ZTF data release
@@ -133,7 +134,7 @@ def check_catalogs(ra, dec, radius_arcsec=10.0):
 
 def fetch_snad_dr(ra, dec):
     resp = requests.get(
-        "https://db.ztf.snad.space/api/v3/data/latest/circle/full/json",
+        "https://db.ztf.snad.space/api/v3/data/dr24/circle/full/json",
         params={"ra": ra, "dec": dec, "radius_arcsec": 2.0},
         timeout=45,
     )

@@ -47,6 +47,7 @@ jobs:
           pip install -r requirements-worker.txt
 
       - name: Offline self-checks (broken code must fail loudly, not produce an empty night)
+        id: selfcheck
         run: |
           python -m pipeline.features
           python -c "import pipeline.catalog as c; c.self_check()"
@@ -70,7 +71,7 @@ jobs:
 
       # Açık repoda Actions logları herkese görünür: aday adları yalnız özel repodaki loga yazılır
       - name: Screen new candidates for the bundle queue
-        if: ${{ !cancelled() && env.HAS_DATA == 'true' }}
+        if: ${{ !cancelled() && env.HAS_DATA == 'true' && steps.selfcheck.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           log=journal/oejv_queue/last_sweep.log
@@ -78,7 +79,7 @@ jobs:
           grep '^Checked:' "$log"
 
       - name: Vet queued stars and send READY ones to Telegram
-        if: ${{ !cancelled() && env.HAS_DATA == 'true' }}
+        if: ${{ !cancelled() && env.HAS_DATA == 'true' && steps.selfcheck.outcome == 'success' }}
         timeout-minutes: 60
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
