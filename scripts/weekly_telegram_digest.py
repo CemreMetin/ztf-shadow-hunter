@@ -18,7 +18,8 @@ MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
 
 def build_message(state, data, today):
     since = (today - datetime.timedelta(days=7)).isoformat()
-    queue = {s["oid"]: s for s in state["queued_stars"]}
+    packaged = set(state.get("already_submitted_or_packaged", []))  # earlier bundles are not news
+    queue = {s["oid"]: s for s in state["queued_stars"] if s["oid"] not in packaged}
     new, hold, stuck = [], 0, 0
     for oid, rec in records(data).items():
         if rec.get("status") == "HOLD":
