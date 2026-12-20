@@ -12,9 +12,10 @@ from typing import Dict, List, Optional
 
 import requests
 
-# CDS /simbad/ answered 404 and Harvard timed out in Nov 2026; the IDIA mirror answers, CDS stays as fallback
+# CDS /simbad/ answered 404 after the Nov 2026 cyber incident; try IDIA and CfA Harvard mirrors first, CDS as fallback
 SIMBAD_TAP_URLS = (
     "https://simbad.idia.ac.za/simbad/sim-tap/sync",
+    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
     "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
 )
 # CDS asu-tsv answered 404 in Nov 2026, so the Harvard mirror goes first
@@ -59,7 +60,7 @@ def _query_simbad(ra: float, dec: float, radius_arcsec: float = 5.0) -> Optional
             resp = requests.get(
                 url,
                 params={"request": "doQuery", "lang": "adql", "format": "json", "query": adql},
-                timeout=10,
+                timeout=(6, 12),
             )
             resp.raise_for_status()
             rows = resp.json().get("data", [])

@@ -163,21 +163,26 @@ def star_message(state, data, star, rec):
     vsx = f"https://vsx.aavso.org/index.php?view=results.get&coords={ra:.5f}+{dec:+.5f}&format=d&size=10"
     dr4 = rec["auto"]["dr4"]
     return "\n".join([
-        HEADLINE[dr4["verdict"]], f"{oid} · {star['const']}", "",
-        f"• Tür: {class_tr(rec)}",
-        f"• Dönem: {period_tr(rec)} · Parlaklık: {tr_num(bright, 2)} – {tr_num(faint, 2)} kadir",
-        f"• Güvenirlik: {trust}", dr4_line(dr4), "",
-        f"📦 {package_number(state, data)}. Makale Paketi: {package_progress(data)}",
-        f"🎯 2027 Hedefi: {year_progress(state, data)}", "",
-        f'<a href="{html.escape(alerce)}">ALeRCE</a> · <a href="{html.escape(vsx)}">VSX</a>'])
+        f"<b>{HEADLINE[dr4['verdict']]}</b>",
+        f"<code>{html.escape(oid)}</code> · <b>{html.escape(star['const'])}</b>",
+        "",
+        f"<blockquote>• <b>Tür:</b> {html.escape(class_tr(rec))}\n"
+        f"• <b>Dönem:</b> <code>{html.escape(period_tr(rec))}</code> · <b>Parlaklık:</b> <code>{tr_num(bright, 2)}–{tr_num(faint, 2)} mag</code>\n"
+        f"• <b>Güvenirlik:</b> {html.escape(trust)}\n"
+        f"{html.escape(dr4_line(dr4))}</blockquote>",
+        "",
+        f"📦 <b>{package_number(state, data)}. Makale Paketi:</b> <code>{package_progress(data)}</code>",
+        f"🎯 <b>365 Yıldız Hedefi:</b> <code>{year_progress(state, data)}</code>",
+        "",
+        f'🔗 <a href="{html.escape(alerce)}">ALeRCE</a>  ·  <a href="{html.escape(vsx)}">AAVSO VSX</a>'])
 
 
 def package_full_message(state, data):
     ready, target = data.get("ready_count", 0), data["target"]
     return "\n".join([
-        f"🚀 ZTF · {package_number(state, data)}. Makale Paketi Doldu! ({ready} / {target})", "",
-        f"{ready} temiz yıldız hazır. Müsait olduğunda bilgisayardan makaleyi derleyebiliriz.",
-        f"🎯 Yıllık hedef: {year_progress(state, data)}"])
+        f"🚀 <b>ZTF · {package_number(state, data)}. MAKALE PAKETİ DOLDU!</b> (<code>{ready} / {target}</code>)", "",
+        f"<blockquote>{ready} temiz yıldız analizi tamamlandı. Müsait olduğunda makaleyi derleyebiliriz.</blockquote>",
+        f"🎯 <b>365 Yıldız Hedefi:</b> <code>{year_progress(state, data)}</code>"])
 
 
 def send_telegram(text, photo=None):
@@ -192,7 +197,9 @@ def send_telegram(text, photo=None):
             resp = requests.post(base + "sendPhoto", data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
                                  files={"photo": fh}, timeout=60)
     else:
-        resp = requests.post(base + "sendMessage", data={"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML"},
+        resp = requests.post(base + "sendMessage",
+                             data={"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML",
+                                   "disable_web_page_preview": "true"},
                              timeout=60)
     if not resp.ok:
         raise RuntimeError(f"Telegram {resp.status_code}: {resp.text[:300]}")
