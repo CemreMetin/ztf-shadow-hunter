@@ -8,13 +8,43 @@ Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 import argparse
 import datetime
 import html
+import json
 import sys
 
-from auto_bundle_vet import (QUEUE_DIR, class_tr, package_number, package_progress, period_tr, read_json,
+from auto_bundle_vet import (QUEUE_DIR, ROOT, class_tr, package_number, period_tr, read_json,
                              records, send_telegram, tr_num, utc_now, year_progress)
 
 MONTHS = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
           "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
+MILESTONES = (50, 100, 150, 200, 250, 300, 365)
+
+
+def tr_int(n):
+    return f"{n:,}".replace(",", ".")
+
+
+def bar(done, target, width=10):
+    filled = min(round(width * done / target), width) if target else 0
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+
+def csv_rows(path):
+    if not path.exists():
+        return 0
+    return max(0, sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip()) - 1)
+
+
+def scan_telemetry(state, packaged, queue):
+    seen_path = ROOT / "data" / "seen_oids.json"
+    scanned = len(json.loads(seen_path.read_text(encoding="utf-8"))) if seen_path.exists() else 0
+    batches = len(list((QUEUE_DIR / "pending_candidates").glob("batch_*.npz")))
+    byprod = (
+        csv_rows(ROOT / "data" / "known_eclipsing_binaries.csv")
+        + csv_rows(ROOT / "data" / "known_cataclysmic_variables.csv")
+        + csv_rows(ROOT / "data" / "known_agn_flares.csv")
+    )
+    deep_screened = len(state.get("checked_rejected_oids", [])) + len(packaged) + len(queue)
+    return scanned, batches, deep_screened, byprod
 
 
 def build_message(state, data, today):
@@ -38,12 +68,14 @@ def build_message(state, data, today):
                 )
     waiting = sum(oid not in records(data) for oid in queue)
     ready = data.get("ready_count", 0)
-    total_done = state.get("submitted_total", 16) + ready
+    target = data["target"]
+    submitted = state.get("submitted_total", 16)
+    papers_done = submitted // target if target else 0
+    total_done = submitted + ready
     goal = state.get("year_goal", 365)
-    pct = tr_num(100.0 * total_done / goal, 1) if goal else "0,0"
-    year_filled = min(round(10 * total_done / goal), 10) if goal else 0
-    year_bar = "[" + "█" * year_filled + "░" * (10 - year_filled) + "]"
-    screened = len(state.get("checked_rejected_oids", [])) + len(packaged) + len(queue)
+    milestone = next((m for m in MILESTONES if total_done < m), goal)
+    m_pct = tr_num(100.0 * total_done / milestone, 0) if milestone else "0"
+    scanned, batches, deep_screened, byprod = scan_telemetry(state, packaged, queue)
 
     lines = [
         "🔭 <b>ZTF SHADOW HUNTER · HAFTALIK RAPOR</b>",
@@ -60,18 +92,29 @@ def build_message(state, data, today):
             "Bu hafta yeni katalog dışı yıldız çıkmadı — sıkı Gaia DR4 &amp; katalog süzgeci aktif.</blockquote>"
         )
 
+    pkg_extra = []
+    if hold:
+        pkg_extra.append(f"{hold} incelemede")
+    if stuck:
+        pkg_extra.append(f"{stuck} elle bakılacak")
+    if waiting:
+        pkg_extra.append(f"{waiting} sırada")
+    pkg_suffix = f" <i>(+ {', '.join(pkg_extra)})</i>" if pkg_extra else ""
+
     lines += [
         "",
-        "<b>📊 Görev Telemetrisi</b>",
-        f"• 📦 <b>{package_number(state, data)}. Makale Paketi:</b> <code>{package_progress(data)}</code>",
-        f"• 🎯 <b>365 Yıldız Hedefi:</b> <code>{year_progress(state, data)}</code>  <code>{year_bar}</code> <b>%{pct}</b>",
-        f"• 🧬 <b>Toplam Elenen Aday:</b> <code>{screened:,}</code>".replace(",", "."),
+        "<b>📊 Güncel Görev Durumu</b>",
+        f"• 📚 <b>Tamamlanan Makaleler:</b> <code>{papers_done}</code> (<code>{submitted}</code> yıldız hazır · <code>V1–V{submitted}</code>)",
+        f"• 📦 <b>{package_number(state, data)}. Makale Paketi:</b> <code>{ready} / {target}</code>{pkg_suffix}",
+        f"• 🏆 <b>{milestone} Yıldız Kilometre Taşı:</b> <code>{total_done} / {milestone}</code>  <code>{bar(total_done, milestone)}</code> <b>%{m_pct}</b>",
+        f"• 🎯 <b>Yıllık Hedef:</b> <code>{year_progress(state, data)}</code>",
+        "",
+        "<b>🛰️ Tarama Telemetrisi</b>",
+        f"• 🌌 <b>Taranan Gökcismi:</b> <code>{tr_int(scanned)}</code> <i>({batches} tarama paketi)</i>",
+        f"• 🧬 <b>Derin Katalog Süzgeci:</b> <code>{tr_int(deep_screened)}</code> aday · <code>{tr_int(byprod)}</code> bilinen EB/CV ayrıştırıldı",
     ]
-    for count, label in ((hold, "⏳ İnceleme Bekleyen"), (stuck, "🔍 Elle Bakılacak"), (waiting, "🕒 Sırada Bekleyen")):
-        if count:
-            lines.append(f"• {label}: <code>{count}</code> yıldız")
 
-    if ready < data["target"]:
+    if ready < target:
         lines += ["", "<i>Sistem 7/24 Palomar arşivini taramaya devam ediyor.</i> 🌌"]
     else:
         lines += ["", "🚀 <b>Yeni makale paketi doldu — derlemeye hazır!</b>"]
