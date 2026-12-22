@@ -88,21 +88,28 @@ def vizier_rows(source: str, ra: float, dec: float, radius_arcsec: float, cols: 
     }
     last_err = None
     for url in VIZIER_URLS:
-        try:
-            resp = requests.get(url, params=params, timeout=10)
-            resp.raise_for_status()
-            if resp.text.lstrip().startswith("<"):
-                raise ValueError("HTML error page instead of asu-tsv")
-            if "-----" not in resp.text:
-                # an empty cone still lists the table's columns; an error (missing table, overload) does not, despite HTTP 200
-                if "#Column" in resp.text:
-                    return []
-                raise ValueError((re.search(r"Error=.*", resp.text) or ["no table in the answer"])[0].strip()[:200])
-            # asu-tsv returns comments, header, units, dashes, then data rows
-            rows = resp.text.split("-----", 1)[1].splitlines()[1:]
-            return [[p.strip() for p in r.split("\t")] for r in rows if r.strip() and not r.startswith("#")]
-        except Exception as exc:
-            last_err = exc
+        for attempt in range(2):
+            try:
+                resp = requests.get(url, params=params, timeout=(8, 25))
+                resp.raise_for_status()
+                if resp.text.lstrip().startswith("<"):
+                    raise ValueError("HTML error page instead of asu-tsv")
+                if "-----" not in resp.text:
+                    # an empty cone still lists the table's columns; an error (missing table, overload) does not, despite HTTP 200
+                    if "#Column" in resp.text:
+                        return []
+                    raise ValueError((re.search(r"Error=.*", resp.text) or ["no table in the answer"])[0].strip()[:200])
+                # asu-tsv returns comments, header, units, dashes, then data rows
+                rows = resp.text.split("-----", 1)[1].splitlines()[1:]
+                return [[p.strip() for p in r.split("\t")] for r in rows if r.strip() and not r.startswith("#")]
+            except requests.HTTPError as exc:
+                last_err = exc
+                if exc.response is not None and exc.response.status_code < 500:
+                    break  # 404 (e.g. offline CDS) won't succeed on retry; move to next mirror
+            except Exception as exc:
+                last_err = exc
+            if attempt == 0:
+                time.sleep(2)
     raise RuntimeError(f"VizieR {source} query failed: {last_err}")
 
 

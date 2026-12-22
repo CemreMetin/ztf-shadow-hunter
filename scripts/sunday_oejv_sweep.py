@@ -119,17 +119,21 @@ def check_gaia(ra, dec):
 
 
 def check_catalogs(ra, dec, radius_arcsec=10.0):
+    """Return (match_str_or_None, simbad_checked). Raises on VizieR/TNS failure; defers SIMBAD if globally down."""
     for name, cat in VIZIER_CATS:
         rows = vizier_rows(cat, ra, dec, radius_arcsec, "_r", max_rows=1)
         if rows:
-            return f"{name}({rows[0][0]}\")"
-    sim = _query_simbad(ra, dec, radius_arcsec=radius_arcsec)
-    if sim:
-        return sim
+            return f"{name}({rows[0][0]}\")", True
     tns = _query_tns(ra, dec)
     if tns:
-        return f"TNS:{tns}"
-    return None
+        return f"TNS:{tns}", True
+    try:
+        sim = _query_simbad(ra, dec, radius_arcsec=radius_arcsec)
+        if sim:
+            return sim, True
+        return None, True
+    except RuntimeError:
+        return None, False  # SIMBAD outage: allow SNAD DR24 pre-screening; auto_bundle_vet still requires SIMBAD for READY
 
 
 def fetch_snad_dr(ra, dec):
@@ -184,6 +188,15 @@ def self_check():
             pass
     finally:
         requests.get, time.sleep = real_get, real_sleep
+    # check_catalogs: SIMBAD outage must defer (simbad_ok=False), never skip VizieR/TNS
+    real_v, real_t, real_s = vizier_rows, _query_tns, _query_simbad
+    globals()["vizier_rows"] = lambda *_a, **_k: []
+    globals()["_query_tns"] = lambda *_a, **_k: None
+    globals()["_query_simbad"] = lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("SIMBAD down"))
+    try:
+        assert check_catalogs(1.0, 2.0) == (None, False)
+    finally:
+        globals()["vizier_rows"], globals()["_query_tns"], globals()["_query_simbad"] = real_v, real_t, real_s
     print("sunday_oejv_sweep self-check OK")
 
 
@@ -265,7 +278,7 @@ def main():
             state["checked_rejected_oids"].append(oid)
             continue
         try:
-            hit = check_catalogs(g["ra"], g["dec"], 10.0)
+            hit, simbad_ok = check_catalogs(g["ra"], g["dec"], 10.0)
         except Exception as exc:
             print(f"cat_err({exc})", flush=True)
             continue
@@ -329,10 +342,12 @@ def main():
             "r_amp": round(r_amp, 3),
             "deep_pts": deep_pts,
             "lc_file": str(lc_path.relative_to(ROOT)),
+            "simbad_pending": not simbad_ok,
         }
         state["queued_stars"].append(rec)
         new_hits.append(rec)
-        print("NEW CLEAN STAR! ->", jname, f"({const}, G={rec['G']}, r_amp={r_amp:.2f}, deep={deep_pts})", flush=True)
+        tag = " (SIMBAD_PENDING)" if not simbad_ok else ""
+        print(f"NEW CLEAN STAR{tag}! ->", jname, f"({const}, G={rec['G']}, r_amp={r_amp:.2f}, deep={deep_pts})", flush=True)
 
     state["last_sweep_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     QUEUE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
