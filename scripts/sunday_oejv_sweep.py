@@ -65,6 +65,11 @@ def defer(state, oid, today):
     state.setdefault("deferred_dr_oids", {})[oid] = today.isoformat()
 
 
+def known_gaia_ids(state):
+    """Gaia sources already published or queued: ZTF can list one star under two object names."""
+    return {str(i) for i in state["paper1_gaia_ids"]} | {s["gaia_source_id"] for s in state["queued_stars"]}
+
+
 def c_star_sigma(gmag, bprp, c_raw):
     if gmag is None or bprp is None or c_raw is None:
         return None, None, False
@@ -167,6 +172,13 @@ def self_check():
     state, day = {}, datetime.date(2026, 12, 16)
     defer(state, "X", day)
     assert deferred_oids(state, day) == {"X"} and not deferred_oids(state, day + datetime.timedelta(days=DEFER_DAYS))
+    state = {"paper1_gaia_ids": ["11"], "queued_stars": [{"oid": "A", "gaia_source_id": "22"}]}
+    assert known_gaia_ids(state) == {"11", "22"}
+    try:
+        known_gaia_ids({"queued_stars": []})
+        raise AssertionError("a missing Paper I list must stop the sweep, not switch the check off")
+    except KeyError:
+        pass
     real_get, real_sleep = requests.get, time.sleep
     codes, waits = [], []
 
@@ -260,6 +272,10 @@ def main():
             continue
         if not g:
             print("no_gaia", flush=True)
+            state["checked_rejected_oids"].append(oid)
+            continue
+        if str(g["source_id"]) in known_gaia_ids(state):
+            print(f"duplicate(Gaia DR3 {g['source_id']})", flush=True)
             state["checked_rejected_oids"].append(oid)
             continue
         G = g.get("phot_g_mean_mag")
