@@ -97,6 +97,8 @@ def build_message(state, data, today):
         pkg_extra.append(f"{hold} incelemede")
     if stuck:
         pkg_extra.append(f"{stuck} elle bakılacak")
+    if data.get("ready_known_count"):
+        pkg_extra.append(f"{data['ready_known_count']} DR4'te biliniyor, sayılmaz")
     if waiting:
         pkg_extra.append(f"{waiting} sırada")
     pkg_suffix = f" <i>(+ {', '.join(pkg_extra)})</i>" if pkg_extra else ""

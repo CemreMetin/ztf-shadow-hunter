@@ -18,6 +18,7 @@ is recorded as PENDING with the reason and retried on later runs. Neither is eve
 
 Usage:
     python scripts/auto_bundle_vet.py [--dry-run] [--max-stars 4]
+    python scripts/auto_bundle_vet.py --star OID    (vet a star again that already has a verdict, e.g. an old HOLD)
     python scripts/auto_bundle_vet.py --self-check
 
 --dry-run works on a temporary copy of the queue folder and prints the messages instead of sending them.
@@ -25,6 +26,7 @@ Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 """
 
 import argparse
+import contextlib
 import datetime
 import html
 import json
@@ -275,13 +277,21 @@ def period_excluded(mods, oid, rec, P):
 
 
 def fetch_catalogs(qdir, catalogs, oid):
-    """Query and cache the catalogs; None if any required one failed."""
+    """Query and cache the catalogs; None if any required one failed and has no earlier successful answer either."""
+    path = qdir / "BUNDLE2_CATALOGS.json"
+    earlier = read_json(path).get(oid, {})
     argv, sys.argv = sys.argv, ["bundle2_catalogs", oid]
     try:
         catalogs.main()
     finally:
         sys.argv = argv
-    cats = read_json(qdir / "BUNDLE2_CATALOGS.json")[oid]
+    stored = read_json(path)
+    cats = stored[oid]
+    for key, old in earlier.items():  # a server that is down today must not erase what it answered before
+        if isinstance(old, dict) and old["status"] == "OK" and cats.get(key, {}).get("status") != "OK":
+            cats[key] = {"answered_utc": earlier["queried_utc"], **old}
+            print(f"[WARN] {key} bugun cevap vermedi; {cats[key]['answered_utc']} tarihli cevabi kullanildi")
+    path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
     failed = [k for k in (*REQUIRED, "neighbour_ZTF") if k in cats and cats[k]["status"] != "OK"]
     if failed:
         print(f"[WARN] katalog sorgusu basarisiz ({', '.join(failed)}); sonraki kosuda tekrar denenecek")
@@ -404,7 +414,8 @@ def process(qdir, mods, state, data, star):
         section, rec = None, None
         store_pending(data, oid, str(exc))
     if section:
-        data["stars"].pop(oid, None)  # a PENDING entry of an earlier run
+        for sec in ("stars", "aperiodic"):  # the entry of an earlier run may be in the other section
+            data.get(sec, {}).pop(oid, None)
         data.setdefault(section, {})[oid] = rec
     write_data(qdir, data)
     try:
@@ -435,6 +446,7 @@ def process(qdir, mods, state, data, star):
 
 
 def announce(qdir, mods, state, data, dry_run):
+    from bundle2_common import count_ready
     queue = {s["oid"]: s for s in state["queued_stars"]}
     alive = None
     for oid, rec in records(data).items():
@@ -454,9 +466,11 @@ def announce(qdir, mods, state, data, dry_run):
             print(f"[WARN] DR4 on onayi yapilamadi, sonraki kosuda tekrar: {exc}")
             continue
         auto["dr4"] = dr4
+        count_ready(data, set(state.get("already_submitted_or_packaged", [])))
+        write_data(qdir, data)  # the count needs the verdict even when no message goes out
         print(f"DR4 {oid}: {dr4['verdict']}", flush=True)
         if dr4["verdict"] == "DR4_KNOWN":
-            auto["notified"] = True  # silent: DR4 already has this star with this period
+            auto["notified"] = True  # silent: DR4 already has this star
             write_data(qdir, data)
             continue
         text = star_message(state, data, queue[oid], rec)
@@ -497,6 +511,22 @@ def self_check():
     assert dr4_verdict(ecl, {"variable": True, "P": [4.0]}, no) == "DR4_KNOWN"  # P/2P not settled by ZTF
     mods = load_modules(QUEUE_DIR)
     _, aperiodic, _, report = mods
+    from bundle2_common import count_ready
+    ready = lambda v: {"status": "READY", "auto": {"dr4": {"verdict": v}} if v else None}
+    tally = {"stars": {"A": ready("NEW"), "B": ready("NO_EB_SOLUTION"), "C": ready("DR4_KNOWN"), "D": ready(None), "E": ready("NEW")},
+             "aperiodic": {"F": ready("DR4_KNOWN"), "G": {**ready("NEW"), "status": "HOLD"}}}
+    count_ready(tally, {"E"})
+    assert (tally["ready_count"], tally["ready_known_count"]) == (2, 2)
+    with tempfile.TemporaryDirectory() as tmp:  # today SIMBAD is down: X has an earlier answer, Y has none
+        path = Path(tmp) / "BUNDLE2_CATALOGS.json"
+        answers = {k: {"status": "OK", "data": []} for k in REQUIRED}
+        down = {**answers, "queried_utc": "2", "SIMBAD": {"status": "FAILED"}}
+        path.write_text(json.dumps({"X": {**answers, "queried_utc": "1"}}), encoding="utf-8")
+        outage = type("Outage", (), {"main": staticmethod(
+            lambda: path.write_text(json.dumps({**read_json(path), sys.argv[1]: down}), encoding="utf-8"))})
+        with contextlib.redirect_stdout(None):
+            assert fetch_catalogs(Path(tmp), outage, "X")["SIMBAD"] == {"answered_utc": "1", "status": "OK", "data": []}
+            assert fetch_catalogs(Path(tmp), outage, "Y") is None
     crash = type("Crash", (), {"PERIOD_FACTOR": {}, "analyse": staticmethod(lambda _oid: 1 / 0)})
     summary = type("Summary", (), {"catalog_summary": staticmethod(lambda _cats: {})})
     try:
@@ -532,6 +562,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-stars", type=int, default=4, help="each analysis takes minutes; the rest wait for the next run")
+    ap.add_argument("--star", metavar="OID", help="vet only this queued star, also when it already has a verdict")
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args()
     if args.self_check:
@@ -549,6 +580,10 @@ def main():
         state.setdefault(key, value)
 
     pending = awaiting(state, data)
+    if args.star:
+        pending = [s for s in state["queued_stars"] if s["oid"] == args.star]
+        if not pending:
+            ap.error("--star: kuyrukta boyle bir yildiz yok")
     print(f"Analiz bekleyen: {len(pending)} (bu kosuda en cok {args.max_stars})", flush=True)
     if pending and not positive_control():
         print("[WARN] VizieR pozitif kontrolu basarisiz (RR Lyr bulunamadi); bu kosuda analiz yok.")
@@ -558,7 +593,7 @@ def main():
         write_state(qdir, state)
         process(qdir, mods, state, data, star)
     announce(qdir, mods, state, data, args.dry_run)
-    print(f"[OZET] READY {data.get('ready_count', 0)} / {data['target']}")
+    print(f"[OZET] READY {data.get('ready_count', 0)} / {data['target']}, DR4_KNOWN {data.get('ready_known_count', 0)}")
 
 
 if __name__ == "__main__":
