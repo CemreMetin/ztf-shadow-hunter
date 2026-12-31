@@ -34,6 +34,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -46,6 +47,7 @@ REQUIRED = ("Gaia_cone20", "Gaia_qso", "AllWISE", *NOVELTY)
 QUIET_MAG = 0.06
 DR4_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
 RR_LYR_DR3 = 2125982599343482624  # positive control: Gaia DR4 must list RR Lyr as variable
+NSS_EB_DR3 = 39378978886362368  # positive control: Gaia DR4 must list an orbit (EclipsingBinary, P = 0.46448 d) for it
 SAME_PERIOD = 0.01  # |P_ZTF - P_DR4| / P_ZTF up to this is the period DR4 already has
 HEADLINE = {"NEW": "✨ Yeni yıldız bulundu!", "NO_EB_SOLUTION": "🔧 DR4'te EB çözümü yok!",
             "DR4_CORRECTION": "🔧 DR4 Düzeltmesi bulundu!"}
@@ -128,13 +130,16 @@ def year_progress(state, data):
 
 def dr4_verdict(rec, dr4, excluded):
     """Telegram gate on Gaia DR4. excluded(P) applies criterion 1 at another period; DR4_KNOWN is never announced."""
+    if "fading_nights" in rec:  # no period to correct; an orbit does not explain aperiodic fading
+        return "DR4_KNOWN" if dr4["variable"] else "NEW"
+    nss = [orbit["P"] for orbit in dr4["nss"]]
+    if nss and not dr4["P"]:  # DR4 has an orbit for this binary, only not from the eclipsing-binary pipeline
+        return "DR4_KNOWN"
     if not dr4["variable"]:
         return "NEW"
-    if "fading_nights" in rec:  # no period to correct
-        return "DR4_KNOWN"
     if not dr4["P"]:
         return "NO_EB_SOLUTION"
-    if all(abs(rec["P"] - p) / rec["P"] > SAME_PERIOD and excluded(p) for p in dr4["P"]):
+    if all(p and abs(rec["P"] - p) / rec["P"] > SAME_PERIOD and excluded(p) for p in [*dr4["P"], *nss]):
         return "DR4_CORRECTION"
     return "DR4_KNOWN"
 
@@ -237,8 +242,12 @@ def positive_control():
 
 def dr4_tap(adql):
     """Rows of a Gaia archive query; raises on any failure, so an error never reads as "not in DR4"."""
-    resp = requests.post(DR4_TAP, data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
-                         timeout=120)
+    for wait in (3, 8, 20, None):  # the archive answers 503 when its queue is full
+        resp = requests.post(DR4_TAP, data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
+                             timeout=120)
+        if wait is None or resp.status_code not in (429, 500, 502, 503, 504):
+            break
+        time.sleep(wait)
     resp.raise_for_status()
     js = resp.json()
     cols = [c["name"] for c in js["metadata"]]
@@ -246,21 +255,24 @@ def dr4_tap(adql):
 
 
 def dr4_lookup(dr3_source_id):
-    """Variability of the DR4 counterpart of a DR3 source: {"dr4_ids", "variable", "P" (eclipsing-binary periods)}."""
-    # a single query joining all three tables times out on the archive (HTTP 408, 2026-12-18), hence two
+    """The DR4 counterpart of a DR3 source: {"dr4_ids", "variable", "P" (eclipsing-binary periods), "nss" (orbits)}."""
+    # a single query joining the tables times out on the archive (HTTP 408, 2026-12-18), hence one per table
     ids = [r["source_id"] for r in dr4_tap("SELECT source_id FROM gaiadr4.dr3_neighbourhood "
                                            f"WHERE dr3_source_id = {int(dr3_source_id)} AND probable_match = 'true'")]
     if not ids:
         raise ValueError("DR4 karsiligi yok")  # every DR3 source has one: an empty answer is a failure
+    id_list = ", ".join(map(str, ids))
     rows = dr4_tap("SELECT s.source_id, e.frequency FROM gaiadr4.vari_summary AS s LEFT JOIN gaiadr4.vari_eclipsing_binary "
-                   f"AS e ON e.source_id = s.source_id WHERE s.source_id IN ({', '.join(map(str, ids))})")
-    return {"dr4_ids": ids, "variable": bool(rows), "P": [1 / r["frequency"] for r in rows if r["frequency"]]}
+                   f"AS e ON e.source_id = s.source_id WHERE s.source_id IN ({id_list})")
+    orbits = dr4_tap(f"SELECT solution_type, period FROM gaiadr4.nss_two_body_orbit WHERE source_id IN ({id_list})")
+    return {"dr4_ids": ids, "variable": bool(rows), "P": [1 / r["frequency"] for r in rows if r["frequency"]],
+            "nss": [{"type": r["solution_type"], "P": r["period"]} for r in orbits]}
 
 
 def dr4_alive():
-    """A dead or changed archive must not read as "not variable": DR4 has to know RR Lyr."""
+    """A dead or changed archive must not read as "not in DR4": it has to know RR Lyr and a published binary orbit."""
     try:
-        return dr4_lookup(RR_LYR_DR3)["variable"]
+        return dr4_lookup(RR_LYR_DR3)["variable"] and bool(dr4_lookup(NSS_EB_DR3)["nss"])
     except (requests.RequestException, ValueError, KeyError):
         return False
 
@@ -456,7 +468,7 @@ def announce(qdir, mods, state, data, dry_run):
         if alive is None:
             alive = dr4_alive()
             if not alive:
-                print("[WARN] Gaia DR4 pozitif kontrolu basarisiz (RR Lyr degisken degil); bu kosuda yildiz bildirimi yok.")
+                print("[WARN] Gaia DR4 pozitif kontrolu basarisiz (RR Lyr ya da bilinen cift yorungesi yok); bu kosuda yildiz bildirimi yok.")
         if not alive:
             continue
         try:
@@ -503,12 +515,45 @@ def self_check():
     queue = {"queued_stars": [{"oid": "A", "vet_tried_utc": "2"}, {"oid": "B"}, {"oid": "C"}]}
     assert [s["oid"] for s in awaiting(queue, {"stars": {"A": {"status": "PENDING"}, "C": {"status": "HOLD"}}})] == ["B", "A"]
     ecl, fade, yes, no = {"P": 2.0}, {"fading_nights": {}}, (lambda _p: True), (lambda _p: False)
-    quiet, var = {"variable": False, "P": []}, {"variable": True, "P": []}
-    assert dr4_verdict(ecl, quiet, no) == "NEW" and dr4_verdict(fade, quiet, no) == "NEW"
-    assert dr4_verdict(ecl, var, no) == "NO_EB_SOLUTION" and dr4_verdict(fade, {"variable": True, "P": [4.0]}, yes) == "DR4_KNOWN"
-    assert dr4_verdict(ecl, {"variable": True, "P": [2.019]}, yes) == "DR4_KNOWN"  # same period within 1 %
-    assert dr4_verdict(ecl, {"variable": True, "P": [4.0]}, yes) == "DR4_CORRECTION"
-    assert dr4_verdict(ecl, {"variable": True, "P": [4.0]}, no) == "DR4_KNOWN"  # P/2P not settled by ZTF
+    dr4 = lambda variable, periods=(), orbits=(): {"variable": variable, "P": list(periods),
+                                                   "nss": [{"type": "EclipsingBinary", "P": p} for p in orbits]}
+    assert dr4_verdict(ecl, dr4(False), no) == "NEW" and dr4_verdict(fade, dr4(False), no) == "NEW"
+    assert dr4_verdict(ecl, dr4(True), no) == "NO_EB_SOLUTION" and dr4_verdict(fade, dr4(True, [4.0]), yes) == "DR4_KNOWN"
+    assert dr4_verdict(ecl, dr4(True, [2.019]), yes) == "DR4_KNOWN"  # same period within 1 %
+    assert dr4_verdict(ecl, dr4(True, [4.0]), yes) == "DR4_CORRECTION"
+    assert dr4_verdict(ecl, dr4(True, [4.0]), no) == "DR4_KNOWN"  # P/2P not settled by ZTF
+    for variable in (True, False):  # an orbit alone is enough, whatever its period
+        assert {dr4_verdict(ecl, dr4(variable, (), [p]), yes) for p in (2.0, 4.0, 700.0, None)} == {"DR4_KNOWN"}
+    assert dr4_verdict(ecl, dr4(True, [4.0], [2.0]), yes) == "DR4_KNOWN"  # the orbit has the right period
+    assert dr4_verdict(ecl, dr4(True, [4.0], [None]), yes) == "DR4_KNOWN"
+    assert dr4_verdict(ecl, dr4(True, [4.0], [4.0]), yes) == "DR4_CORRECTION"  # both wrong
+    assert dr4_verdict(fade, dr4(False, (), [2.0]), yes) == "NEW"
+    real_post, real_sleep = requests.post, time.sleep
+
+    def archive(broken=None):
+        def post(_url, data, timeout):
+            table = next(t for t in ("dr3_neighbourhood", "vari_summary", "nss_two_body_orbit") if t in data["QUERY"])
+            rows = {"dr3_neighbourhood": (["source_id"], [[7]]), "vari_summary": (["source_id", "frequency"], [[7, None]]),
+                    "nss_two_body_orbit": (["solution_type", "period"], [["EclipsingBinary", 2.0]])}[table]
+            resp = requests.Response()
+            resp.status_code = 503 if table == broken else 200
+            resp._content = json.dumps({"metadata": [{"name": n} for n in rows[0]], "data": rows[1]}).encode()
+            return resp
+        return post
+
+    try:
+        time.sleep = lambda _s: None
+        requests.post = archive()
+        assert dr4_lookup(1) == {"dr4_ids": [7], "variable": True, "P": [], "nss": [{"type": "EclipsingBinary", "P": 2.0}]}
+        requests.post = archive(broken="nss_two_body_orbit")
+        try:
+            dr4_lookup(1)
+            raise AssertionError("a failed orbit query must raise, never read as no orbit")
+        except requests.HTTPError:
+            pass
+        assert not dr4_alive()
+    finally:
+        requests.post, time.sleep = real_post, real_sleep
     mods = load_modules(QUEUE_DIR)
     _, aperiodic, _, report = mods
     from bundle2_common import count_ready
