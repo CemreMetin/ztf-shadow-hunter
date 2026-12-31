@@ -24,6 +24,8 @@ from alerce.core import Alerce  # noqa: E402
 from astropy import units as u  # noqa: E402
 from astropy.coordinates import EarthLocation, SkyCoord  # noqa: E402
 from astropy.time import Time  # noqa: E402
+from scipy.optimize import minimize_scalar  # noqa: E402
+from scipy.stats import binom  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pipeline.catalog import _query_simbad, _query_tns, _query_vsx, vizier_rows  # noqa: E402
@@ -43,6 +45,11 @@ W1_SAT, W3_SAT = 8.0, 3.8
 DIP_WINDOW_DAYS, DIP_DEPTH_MAG, MIN_DIP_EPOCHS = 30.0, 0.5, 3
 G_CENSOR_MAG = 20.0  # ZTF g 5-sigma limit ~20.8: faint g points are censored, faking blueing in dips
 CODY_DIPPER, CODY_FRAC, CODY_MIN_N = 0.25, 0.10, 20
+COLOR_MIN_PAIRS, COLOR_MIN_DEPTH, COLOR_NSIGMA = 5, 0.10, 3.0
+COLOR_MIN_BASE = 10  # quiet points per band and field needed for a zero level
+G_DROPOUT_P = 0.01  # chance probability below which missing in-dip g detections count as censoring
+G_DROPOUT_MAG = 19.0  # brighter g points do not get lost: moonlit nights still reach ~19.5
+STEEPEST_DUST = 1.5  # dg/dr of small-grain dust, for the faintest g a dip of a given r depth can reach
 
 # Fixed scope table: (G_min, G_max, Dec_min, Dec_max); None = no limit. First version by design: transparent,
 # fast, no extra queries. It ignores crowding and sky-coverage holes.
@@ -145,6 +152,91 @@ def dip_epochs(bjd: np.ndarray, mag: np.ndarray, center: float, median: float) -
     return int(np.unique(np.floor(bjd[m])).size)
 
 
+def ir_label(flag: str, reason: str) -> str:
+    """Wording for reports: AllWISE can show an excess, but its absence never proves a star has no disk."""
+    if "failed" in reason:
+        return "IR sorgusu başarısız"
+    return "IR fazlası var" if flag == "YES" else "IR fazlası saptanmadı"
+
+
+def nightly_means(df: pd.DataFrame) -> pd.DataFrame:
+    """Inverse-variance mean per band, field and UT night (one Palomar night never crosses a UT day)."""
+    w = 1.0 / df["err"] ** 2
+    x = df.assign(night=np.floor(df["bjd"] - 0.5).astype(int), w=w, wm=w * df["mag"])
+    x = x.groupby(["band", "field", "night"], as_index=False)[["w", "wm"]].sum()
+    return x.assign(mag=x["wm"] / x["w"], err=x["w"] ** -0.5)[["band", "field", "night", "mag", "err"]]
+
+
+def color_slope(dr: pd.DataFrame, center: float, half_window: float = DIP_WINDOW_DAYS) -> Dict[str, object]:
+    """Slope of the g fading against the r fading (1 = grey, > 1 = reddening) in center +/- half_window days.
+
+    Each band and field is measured from its own quiet median, so the line goes through the origin, and both axes carry
+    errors. d(g-r)/dr is not used: r noise enters both of its axes and fakes blueing. Pairs share a night and a field.
+    dr needs the columns band, field, bjd, mag, err."""
+    out: Dict[str, object] = {"verdict": "INSUFFICIENT_COLOR_PAIRS", "slope": None, "slope_err": None, "n_pairs": 0,
+                              "g_in_dip": None}
+    inside = (dr["bjd"] - center).abs() <= half_window
+    base = {}
+    for key, q in dr[~inside].groupby(["band", "field"])["mag"]:
+        if len(q) >= COLOR_MIN_BASE:
+            med = q.median()
+            base[key] = (med, 1.2533 * 1.4826 * float((q - med).abs().median()) / math.sqrt(len(q)))
+    g_mag = dr.loc[inside & (dr["band"] == "zg"), "mag"]
+    nights = nightly_means(dr)
+    nights = nights[[(b, f) in base for b, f in zip(nights["band"], nights["field"])]]
+    nights["d"] = [m - base[b, f][0] for b, f, m in zip(nights["band"], nights["field"], nights["mag"])]
+    r = nights[nights["band"] == "zr"].merge(nights[nights["band"] == "zg"], on=["field", "night"], how="left",
+                                           suffixes=("_r", "_g"))
+    in_night = (r["night"] + 0.5 - center).abs() <= half_window + 0.5
+    dip, quiet = r[in_night], r[~in_night]
+    dip = dip.assign(g_base=[base.get(("zg", f), (float("nan"), 0.0))[0] for f in dip["field"]])
+
+    def faintest(slope: float) -> float:  # g level the r depth implies, also where g itself is missing
+        return float(np.nanmax([*(dip["g_base"] + slope * dip["d_r"]), *g_mag, float("-inf")]))
+
+    lossy = dip[(dip["d_r"] >= COLOR_MIN_DEPTH) & (dip["g_base"] + STEEPEST_DUST * dip["d_r"] > G_DROPOUT_MAG)]
+    usual = float(quiet["d_g"].notna().mean()) if len(quiet) else 0.0
+    dropout = len(lossy) > 0 and binom.cdf(int(lossy["d_g"].notna().sum()), len(lossy), usual) < G_DROPOUT_P
+    pairs = dip.dropna(subset=["d_g"])
+    out["n_pairs"] = int((((pairs["d_r"] + pairs["d_g"]) / 2) >= COLOR_MIN_DEPTH).sum())  # both bands, so noise in one does not select
+    enough = out["n_pairs"] >= COLOR_MIN_PAIRS
+    level = faintest(1.0 if enough else STEEPEST_DUST)
+    out["g_in_dip"] = level if math.isfinite(level) else None  # None: no g data at all
+    if level > G_CENSOR_MAG or dropout:
+        out["verdict"] = "CENSORED / UNCONSTRAINED"
+        return out
+    if not enough:
+        return out
+    x, y, ex, ey = (pairs[c].to_numpy(float) for c in ("d_r", "d_g", "err_r", "err_g"))
+
+    def chi2(theta: float) -> float:  # effective-variance fit in the angle, so no slope is preferred by the parametrisation
+        c, s = math.cos(theta), math.sin(theta)
+        return float(np.sum((y * c - x * s) ** 2 / ((ey * c) ** 2 + (ex * s) ** 2)))
+
+    best = minimize_scalar(chi2, bounds=(0.0, math.pi / 2), method="bounded", options={"xatol": 1e-7})
+    step = 1e-3
+    curv = (chi2(best.x + step) - 2 * chi2(best.x) + chi2(best.x - step)) / step ** 2
+    slope, jac = math.tan(best.x), 1.0 / math.cos(best.x) ** 2
+    scale = max(1.0, chi2(best.x) / (len(x) - 1))  # scatter beyond the listed errors widens the uncertainty
+    var = jac ** 2 * 2.0 / curv * scale if curv > 0 else float("inf")
+    # The zero level drifts by more than its formal error (ZTF calibration, slow stellar changes): measure it as the
+    # scatter of the same residual in the other windows of this light curve.
+    blocks = (quiet["d_g"] - slope * quiet["d_r"]).groupby(np.floor((quiet["night"] - center) / (2 * half_window)))
+    blocks = blocks.median()[blocks.count() >= COLOR_MIN_PAIRS]
+    zero = max([math.hypot(base["zg", f][1], slope * base["zr", f][1]) for f in pairs["field"]])
+    zero = max(zero, float(blocks.std())) if len(blocks) > 2 else zero
+    var += (zero * np.abs(x).sum() / float(np.sum(x ** 2))) ** 2
+    err = math.sqrt(var)
+    out["g_in_dip"] = max(out["g_in_dip"], faintest(slope))
+    if out["g_in_dip"] > G_CENSOR_MAG:  # the fitted reddening puts the minimum below the limit after all
+        out["verdict"] = "CENSORED / UNCONSTRAINED"
+        return out
+    sig = (slope - 1.0) / err
+    out.update(slope=slope, slope_err=err,
+               verdict="REDDENING" if sig > COLOR_NSIGMA else "BLUEING" if sig < -COLOR_NSIGMA else "GREY_CONSISTENT")
+    return out
+
+
 def overlap_offset(t_a: np.ndarray, m_a: np.ndarray, t_b: np.ndarray, m_b: np.ndarray) -> Tuple[float, int]:
     """Median of m_a - m_b in the shared time window (NaN if fewer than 5 points each)."""
     lo, hi = max(t_a.min(), t_b.min()), min(t_a.max(), t_b.max())
@@ -199,6 +291,8 @@ def self_check() -> None:
     assert not ipd_blend("0", "0.219", "0", "0.948")  # ZTF18aaakxrr
     assert ipd_blend("0", "0.15", "0", "1.30") and ipd_blend("3", "", "0", "") and ipd_blend("0", "0.0", "2", "1.0")
     assert not ipd_blend("2", "", "", "")
+    assert ir_label("NO", "") == ir_label("UNCERTAIN", "no clean W3") == "IR fazlası saptanmadı"
+    assert ir_label("UNCERTAIN", "AllWISE query failed") == "IR sorgusu başarısız"
     assert dip_epochs(nights, np.full(5, 18.0), 1.0, 17.0) == 3  # two points on night 0 count once, day 40 is outside
     t = np.arange(20.0)
     assert abs(paired_offset(t + 0.001, t * 0 + 17.02, t, t * 0 + 17.0)[0] - 0.02) < 1e-9
@@ -224,8 +318,8 @@ def fetch_dr(ra: float, dec: float) -> pd.DataFrame:
             continue
         # SNAD returns only catflags == 0 points: len(lc) equals meta.ngoodobs
         assert len(obj["lc"]) == obj["meta"]["ngoodobs"], dr_oid
-        rows += [(dr_oid, band, p["mjd"], p["mag"], p["magerr"]) for p in obj["lc"]]
-    return pd.DataFrame(rows, columns=["dr_oid", "band", "mjd", "mag", "err"])
+        rows += [(dr_oid, band, obj["meta"]["fieldid"], p["mjd"], p["mag"], p["magerr"]) for p in obj["lc"]]
+    return pd.DataFrame(rows, columns=["dr_oid", "band", "field", "mjd", "mag", "err"])
 
 
 def fetch_alerts(client: Alerce, oid: str) -> pd.DataFrame:
@@ -376,11 +470,12 @@ def identity_report(ra: float, dec: float) -> Tuple[List[str], Dict[str, object]
         info["ir"] = ir_excess_flag(w)
     lines.append(f"- **IR_EXCESS: {info['ir'][0]}** ({info['ir'][1]}). AllWISE epoch ~2010, ZTF 2018+; "
                  "interstellar reddening shifts W1-W2 only slightly. This is a flag, not a class.")
+    lines.append(f"  - {ir_label(*info['ir'])}")
     return lines, info
 
 
 def lc_metrics(dr: pd.DataFrame, deep_bjd: float) -> Tuple[List[str], List[str]]:
-    """(lines, flags): Cody M on the primary DR oid per band, in-dip sampling, g-band censoring."""
+    """(lines, flags): Cody M on the primary DR oid per band, in-dip sampling, dip colour, g-band censoring."""
     lines, flags, epochs = [], [], []
     for band in BANDS:
         b = dr[dr["band"] == band]
@@ -395,6 +490,9 @@ def lc_metrics(dr: pd.DataFrame, deep_bjd: float) -> Tuple[List[str], List[str]]
     if max(epochs, default=0) < MIN_DIP_EPOCHS:
         flags.append("LOW_DIP_SAMPLING")
         lines.append(f"- **[LOW_DIP_SAMPLING]** fewer than {MIN_DIP_EPOCHS} independent nights in the deepest dip")
+    c = color_slope(dr, deep_bjd)
+    fit = "" if c["slope"] is None else f": dg/dr={c['slope']:.2f}+/-{c['slope_err']:.2f} (1 = grey, >1 = reddening)"
+    lines.append(f"- Dip colour {c['verdict']}{fit}; {c['n_pairs']} same-night same-field pairs in the dip")
     g = dr.loc[dr["band"] == "zg", "mag"]
     if not g.empty and g.max() >= G_CENSOR_MAG:
         flags.append("G_CENSORING_WARNING")
