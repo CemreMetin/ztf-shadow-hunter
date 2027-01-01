@@ -41,7 +41,7 @@ def scan_telemetry(state, packaged, queue):
     byprod = (
         csv_rows(ROOT / "data" / "known_eclipsing_binaries.csv")
         + csv_rows(ROOT / "data" / "known_cataclysmic_variables.csv")
-        + csv_rows(ROOT / "data" / "known_agn_flares.csv")
+        + csv_rows(ROOT / "data" / "agn_flares.csv")
     )
     deep_screened = len(state.get("checked_rejected_oids", [])) + len(packaged) + len(queue)
     return scanned, batches, deep_screened, byprod
@@ -113,7 +113,7 @@ def build_message(state, data, today):
         "",
         "<b>🛰️ Tarama Telemetrisi</b>",
         f"• 🌌 <b>Taranan Gökcismi:</b> <code>{tr_int(scanned)}</code> <i>({batches} tarama paketi)</i>",
-        f"• 🧬 <b>Derin Katalog Süzgeci:</b> <code>{tr_int(deep_screened)}</code> aday · <code>{tr_int(byprod)}</code> bilinen EB/CV ayrıştırıldı",
+        f"• 🧬 <b>Derin Katalog Süzgeci:</b> <code>{tr_int(deep_screened)}</code> aday · <code>{tr_int(byprod)}</code> bilinen EB/CV/AGN ayrıştırıldı",
     ]
 
     if ready < target:
