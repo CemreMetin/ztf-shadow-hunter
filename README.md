@@ -138,6 +138,7 @@ python triage.py
 │   ├── benchmark_recall.py              # Positive-control recall + trap benchmark
 │   ├── deep_vet.py                      # One-object deep vetting + VSX draft
 │   ├── nightly_vet.py                   # Cloud deep vetting + optional Telegram alerts
+│   ├── observing_card.py                # Coming eclipses of one star from one observatory
 │   └── export_sunday_picks.py           # Exports static Sunday triage report & plots
 ├── docs/results/
 │   └── vetting_summary.md               # Scan counts, benchmark, rejects & known limits
