@@ -276,7 +276,7 @@ def self_check() -> None:
     assert ir_excess_flag(dict(clean, qph="CAAU"))[0] == "UNCERTAIN"
     assert ir_excess_flag(None)[0] == "UNCERTAIN"
     assert koenig_w3_ok(20.0, 1.0) and not koenig_w3_ok(20.0, 2.0) and not koenig_w3_ok(7.9, 0.0)
-    c, s, bad = c_star_sigma(16.833633, 2.695517, 1.438)  # ZTF18abxiswj, hand-computed f(x)=1.43564
+    c, s, bad = c_star_sigma(16.833633, 2.695517, 1.438)  # hand-computed f(x)=1.43564
     assert abs(c - 0.00236) < 1e-4 and abs(s - 0.0253) < 1e-3 and not bad, (c, s)
     assert c_star_sigma(16.8, 0.3, 1.154360 + 0.033772 * 0.3 + 0.032277 * 0.09 + 0.2)[2]
     assert abs(c_star_sigma(18.0, 5.0, 1.057572 + 0.140537 * 5.0)[0]) < 1e-12
@@ -287,7 +287,7 @@ def self_check() -> None:
     assert cody_label(cody_asymmetry(np.r_[base, np.full(15, 15.5)])) == "burster"
     assert cody_label(cody_asymmetry(base[:10])) == "n<20"
     nights = np.array([0.1, 0.2, 1.1, 2.1, 40.0])
-    assert not ipd_blend("1", "0.113", "0", "0.970")  # ZTF18abxiswj: faint-star gofha, single-star RUWE
+    assert not ipd_blend("1", "0.113", "0", "0.970")  # faint-star gofha, single-star RUWE
     assert not ipd_blend("0", "0.219", "0", "0.948")  # ZTF18aaakxrr
     assert ipd_blend("0", "0.15", "0", "1.30") and ipd_blend("3", "", "0", "") and ipd_blend("0", "0.0", "2", "1.0")
     assert not ipd_blend("2", "", "", "")
